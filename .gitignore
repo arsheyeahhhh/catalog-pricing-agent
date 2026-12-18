@@ -1,0 +1,25 @@
+# Python environments & caches
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Environment & secrets
+.env
+
+# Generated vector store & runtime review queue outputs
+data/chroma_db/*
+!data/chroma_db/.gitkeep
+data/review_queue/*.json
+
+# Editor & IDE
+.vscode/
+
+# OS temp & metadata files
+Thumbs.db
+Desktop.ini
+*.tmp
+*.bak
+.DS_Store
