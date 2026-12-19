@@ -1,0 +1,26 @@
+services:
+  api:
+    build: .
+    container_name: catalog-pricing-api
+    ports:
+      - "8000:8000"
+    environment:
+      CHROMA_PERSIST_DIR: data/chroma_db
+      MASTER_CATALOG_PATH: data/master_catalog/master_catalog.csv
+      REVIEW_QUEUE_DIR: data/review_queue
+      API_BASE_URL: http://localhost:8000
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+
+  ui:
+    build: .
+    container_name: catalog-pricing-ui
+    command: ["streamlit", "run", "src/ui/app.py", "--server.port", "8501", "--server.address", "0.0.0.0"]
+    ports:
+      - "8501:8501"
+    environment:
+      API_BASE_URL: http://api:8000
+    depends_on:
+      - api
+    restart: unless-stopped

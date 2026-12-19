@@ -5,3 +5,6 @@ __pycache__/
 .pytest_cache/
 .env
 tests/
+data/chroma_db/*
+!data/chroma_db/.gitkeep
+data/review_queue/*.json
