@@ -1,6 +1,7 @@
 """Layer 1 invoice ingestion and deterministic document parsing package."""
 
 from src.ingestion.parser import (
+    InvoiceParseError,
     SUPPORTED_EXTENSIONS,
     parse_csv_invoice,
     parse_invoice_upload,
@@ -9,6 +10,7 @@ from src.ingestion.parser import (
 )
 
 __all__ = [
+    "InvoiceParseError",
     "SUPPORTED_EXTENSIONS",
     "parse_csv_invoice",
     "parse_invoice_upload",

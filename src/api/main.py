@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from src.extraction.schemas import NormalizedProduct
-from src.ingestion.parser import SUPPORTED_EXTENSIONS, parse_invoice_upload
+from src.ingestion.parser import InvoiceParseError, SUPPORTED_EXTENSIONS, parse_invoice_upload
 from src.pricing.calculator import AnomalyFlag, PricingResult
 from src.resolution.matcher import (
     DEFAULT_CATALOG_PATH,
@@ -204,8 +204,21 @@ def create_app(
 
         try:
             products = parse_invoice_upload(filename, content)
+        except InvoiceParseError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"error_code": exc.error_code, "message": str(exc)},
+            ) from exc
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"error_code": "validation_error", "message": str(exc)},
+            ) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=422,
+                detail={"error_code": "parse_error", "message": str(exc)},
+            ) from exc
 
         active_matcher = _get_or_init_matcher(application)
         queue_dir: Path = application.state.review_queue_dir

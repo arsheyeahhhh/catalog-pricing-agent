@@ -32,6 +32,7 @@ _UNIT_ALIASES: dict[str, WeightUnit] = {
     "l": "l",
     "lt": "l",
     "ltr": "l",
+    "ltrs": "l",
     "liter": "l",
     "liters": "l",
     "litre": "l",
@@ -42,6 +43,11 @@ _UNIT_ALIASES: dict[str, WeightUnit] = {
     "pieces": "pcs",
     "unit": "pcs",
     "units": "pcs",
+    "count": "pcs",
+    "wipe": "pcs",
+    "wipes": "pcs",
+    "usable wipe": "pcs",
+    "usable wipes": "pcs",
 }
 
 
