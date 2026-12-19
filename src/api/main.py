@@ -6,11 +6,22 @@ import json
 import os
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from src.export.analytics_export import (
+    ANALYTICS_SUMMARY_COLUMNS,
+    LINE_ITEMS_COLUMNS,
+    REVIEW_QUEUE_COLUMNS,
+    build_analytics_summary_rows,
+    build_line_items_rows,
+    build_review_queue_rows,
+    export_to_csv_bytes,
+    export_to_xlsx_bytes,
+)
 from src.extraction.schemas import NormalizedProduct
 from src.ingestion.parser import InvoiceParseError, SUPPORTED_EXTENSIONS, parse_invoice_upload
 from src.pricing.calculator import AnomalyFlag, PricingResult
@@ -166,6 +177,22 @@ def create_app(
     application.state.review_queue_dir = Path(
         review_queue_dir or os.getenv("REVIEW_QUEUE_DIR", str(DEFAULT_REVIEW_QUEUE_DIR))
     )
+    application.state.last_processed_items = []
+
+    def _collect_review_queue_entries() -> tuple[list[ReviewQueueEntry], list[str]]:
+        queue_dir: Path = application.state.review_queue_dir
+        if not queue_dir.exists():
+            return [], []
+
+        json_files = sorted(queue_dir.glob("*.json"), key=lambda p: p.name, reverse=True)
+        entries: list[ReviewQueueEntry] = []
+        corrupted: list[str] = []
+        for path in json_files:
+            try:
+                entries.append(_read_review_queue_file(path))
+            except (OSError, json.JSONDecodeError, ValueError):
+                corrupted.append(path.name)
+        return entries, corrupted
 
     @application.get("/health", response_model=HealthResponse)
     def health() -> HealthResponse:
@@ -195,12 +222,18 @@ def create_app(
         if ext not in SUPPORTED_EXTENSIONS:
             raise HTTPException(
                 status_code=400,
-                detail=f"Unsupported file type '{ext or 'unknown'}'. Expected CSV, TXT, or PDF.",
+                detail={
+                    "error_code": "unsupported_file_type",
+                    "message": f"Unsupported file type '{ext or 'unknown'}'. Expected CSV, TXT, PDF, PNG, JPG, or JPEG.",
+                },
             )
 
         content = await file.read()
         if not content:
-            raise HTTPException(status_code=400, detail="Uploaded invoice file is empty.")
+            raise HTTPException(
+                status_code=400,
+                detail={"error_code": "empty_file", "message": "Uploaded invoice file is empty."},
+            )
 
         try:
             products = parse_invoice_upload(filename, content)
@@ -294,6 +327,8 @@ def create_app(
                     if queued_path.exists():
                         review_entries.append(_read_review_queue_file(queued_path))
 
+        application.state.last_processed_items = items
+
         return InvoiceProcessResponse(
             filename=filename,
             total_items=len(items),
@@ -309,24 +344,58 @@ def create_app(
 
     @application.get("/api/v1/review-queue", response_model=ReviewQueueResponse)
     def list_review_queue() -> ReviewQueueResponse:
-        queue_dir: Path = application.state.review_queue_dir
-        if not queue_dir.exists():
-            return ReviewQueueResponse(count=0, items=[], corrupted_files=[])
-
-        json_files = sorted(queue_dir.glob("*.json"), key=lambda p: p.name, reverse=True)
-        items: list[ReviewQueueEntry] = []
-        corrupted: list[str] = []
-
-        for path in json_files:
-            try:
-                items.append(_read_review_queue_file(path))
-            except (OSError, json.JSONDecodeError, ValueError):
-                corrupted.append(path.name)
-
+        items, corrupted = _collect_review_queue_entries()
         return ReviewQueueResponse(
             count=len(items),
             items=items,
             corrupted_files=corrupted,
+        )
+
+    @application.get("/api/v1/exports/csv")
+    def export_csv(
+        scope: Literal["line_items", "analytics_summary", "review_queue"] = Query(default="line_items"),
+    ) -> Response:
+        queue_entries, _ = _collect_review_queue_entries()
+        processed_items = application.state.last_processed_items
+
+        if scope == "analytics_summary":
+            rows = build_analytics_summary_rows(processed_items, queue_entries)
+            columns = ANALYTICS_SUMMARY_COLUMNS
+            out_name = "analytics_summary.csv"
+        elif scope == "review_queue":
+            rows = build_review_queue_rows(queue_entries)
+            columns = REVIEW_QUEUE_COLUMNS
+            out_name = "review_queue.csv"
+        else:
+            rows = build_line_items_rows(processed_items)
+            columns = LINE_ITEMS_COLUMNS
+            out_name = "line_items.csv"
+
+        csv_bytes = export_to_csv_bytes(rows, columns=columns)
+        return Response(
+            content=csv_bytes,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{out_name}"'},
+        )
+
+    @application.get("/api/v1/exports/xlsx")
+    def export_xlsx() -> Response:
+        queue_entries, _ = _collect_review_queue_entries()
+        xlsx_bytes = export_to_xlsx_bytes(application.state.last_processed_items, queue_entries)
+        return Response(
+            content=xlsx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": 'attachment; filename="catalog_analytics.xlsx"'},
+        )
+
+    @application.post("/api/v1/exports/xlsx")
+    def export_xlsx_from_payload(payload: InvoiceProcessResponse) -> Response:
+        queue_entries, _ = _collect_review_queue_entries()
+        xlsx_bytes = export_to_xlsx_bytes(payload.items, queue_entries)
+        return Response(
+            content=xlsx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": 'attachment; filename="catalog_analytics.xlsx"'},
         )
 
     return application

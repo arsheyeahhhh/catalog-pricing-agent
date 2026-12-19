@@ -1,4 +1,4 @@
-"""Deterministic invoice and order-summary parser supporting CSV, TXT, and PDF uploads."""
+"""Deterministic invoice and order-summary parser supporting CSV, TXT, PDF, and image uploads."""
 
 from __future__ import annotations
 
@@ -9,12 +9,17 @@ import re
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 
+from PIL import Image, UnidentifiedImageError
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
-from src.extraction.schemas import NormalizedProduct
+from src.extraction.schemas import NormalizedProduct, SourceModality
+from src.ingestion.errors import InvoiceParseError
+from src.ingestion.ocr import run_ocr
+from src.ingestion.preprocess import preprocess_image, render_pdf_pages_to_images
 
-SUPPORTED_EXTENSIONS = {".csv", ".txt", ".pdf"}
+SUPPORTED_EXTENSIONS = {".csv", ".txt", ".pdf", ".png", ".jpg", ".jpeg"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
 
 _CURRENCY_PREFIX_RE = re.compile(r"^(?:INR|Rs\.?|USD|EUR|GBP|₹|\$|€|£)\s*", re.IGNORECASE)
 _INLINE_PRICE_RE = re.compile(r"(?:INR|Rs\.?|₹|\$|€|£)\s*([\d,]+(?:\.\d+)?)", re.IGNORECASE)
@@ -70,29 +75,23 @@ _SHADE_CODE_RE = re.compile(
 )
 _NYKAA_SKU_RE = re.compile(r"^SKU\s*#\s*(?P<sku>[A-Z0-9_-]+)", re.IGNORECASE)
 _NYKAA_HSN_RE = re.compile(r"^HSN\s*#\s*:?\s*\d+", re.IGNORECASE)
-_NYKAA_SKIP_LINE_RE = re.compile(
-    r"^(?:"
-    r"registered\s+address|"
-    r"104,\s*vasan|"
-    r"u74999mh|"
-    r"for\s+more\s+information|"
-    r"invoice\s+price\s+includes|"
-    r"all\s+disputes|"
-    r"•\s*all\s+disputes|"
-    r"page\s+\d+\s*/\s*\d+|"
-    r"retail\s*/\s*tax\s+invoice|"
-    r"shipping\s*&\s*billing|"
-    r"address\s*:|"
-    r"order\s*#|date\s*:|"
-    r"billing\s*state|place\s+of\s*supply|buyer\s+uid|delivery\s*#|"
-    r"invoice\s*#|sold\s+by|gstin\s*#|"
-    r"product\s+description|sale(?:\s*price)?$|price$|qty\s+disc|qty$|disc$|rate\s+amt|net(?:\s*amt)?$|amt$|"
-    r"item\(s\)\s+in|the\s+box|"
-    r"cod\s+charge|shipping\s*&\s*platform|platform\s+fees|fees$|giftwrap\s+charge|gift\s*wrap|"
-    r"discount\b|wallet\s*:|gv\s+value|tax\s+amount|state\s+entry\s+tax|round\s+off|grand\s+total|"
-    r"refund\s+amount|declaration\s+i|customer\s+self\s+declaration|purpose\s+and\s+not|"
-    r"28\s+khasra|nh-1,|140401|03aafcn|pragya|g93\s+phase|new\s+delhi|india\s*-\s*110047"
-    r")",
+_NYKAA_PAGE_BREAK_RE = re.compile(
+    r"^(?:registered\s+address|page\s+\d+\s*/\s*\d+|retail\s*/\s*tax\s+invoice|invoice\s*#|sold\s+by)",
+    re.IGNORECASE,
+)
+_NYKAA_TABLE_START_RE = re.compile(r"^product\s+description\b", re.IGNORECASE)
+_NYKAA_HEADER_FRAGMENT_RE = re.compile(
+    r"^(?:sale(?:\s*price)?|price|qty(?:\s+disc.*)?|disc|cgst|sgst(?:/ugst)?|igst|net(?:\s*amt)?|amt|rate\s+amt.*)$",
+    re.IGNORECASE,
+)
+_NYKAA_HEADER_END_RE = re.compile(r"^(?:rate\s+amt|net\s*amt|amt)\b", re.IGNORECASE)
+_NYKAA_FEE_RE = re.compile(
+    r"^(?:cod\s+charge|shipping\s*&\s*platform|platform\s+fees|fees|giftwrap\s+charge|gift\s*wrap)\b",
+    re.IGNORECASE,
+)
+_NYKAA_SUMMARY_STOP_RE = re.compile(
+    r"^(?:discount\b|wallet\s*:|gv\s+value|tax\s+amount|state\s+entry\s+tax|round\s+off|grand\s+total|"
+    r"refund\s+amount|declaration\s+i|customer\s+self\s+declaration)",
     re.IGNORECASE,
 )
 _ORDER_SUMMARY_STOP_RE = re.compile(
@@ -121,15 +120,6 @@ _QTY_UNIT_LINE_RE = re.compile(
 )
 _PAREN_SHADE_RE = re.compile(r"\(([^()]{2,40})\)")
 _MONEY_QUANT = Decimal("0.01")
-
-
-class InvoiceParseError(ValueError):
-    """Structured parse error carrying an error_code and HTTP status hint."""
-
-    def __init__(self, error_code: str, message: str, *, status_code: int = 400) -> None:
-        super().__init__(message)
-        self.error_code = error_code
-        self.status_code = status_code
 
 
 def _clean_money_value(raw: str | None) -> Decimal | None:
@@ -204,7 +194,12 @@ def _extract_variant_hint(description: str) -> str | None:
 
     scrubbed = _WEIGHT_RE.sub(" ", description)
     scrubbed = re.sub(r"\d+(?:\.\d+)?%", " ", scrubbed)
-    scrubbed = re.sub(r"\b(?:9TO5|PK OF \d+|PACK OF \d+|PACK X\d+|BUNDLE|SPF\s*\d+)\b", " ", scrubbed, flags=re.IGNORECASE)
+    scrubbed = re.sub(
+        r"\b(?:9TO5|PK OF \d+|PACK OF \d+|PACK X\d+|BUNDLE|SPF\s*\d+)\b",
+        " ",
+        scrubbed,
+        flags=re.IGNORECASE,
+    )
     match = _SHADE_CODE_RE.search(scrubbed.upper())
     if match:
         candidate = match.group(0).strip()
@@ -221,6 +216,8 @@ def _build_product_from_text_fields(
     rate_text: str,
     mrp_text: str | None,
     confidence: float = 0.85,
+    source_modality: SourceModality = "native_text",
+    ocr_confidence: float | None = None,
 ) -> NormalizedProduct:
     unit_cost = _clean_money_value(rate_text)
     if unit_cost is None:
@@ -243,6 +240,8 @@ def _build_product_from_text_fields(
         unit_cost=unit_cost,
         mrp=mrp,
         extraction_confidence=confidence,
+        source_modality=source_modality,
+        ocr_confidence=ocr_confidence,
     )
 
 
@@ -251,10 +250,17 @@ def _is_nykaa_multiline_invoice(content: str) -> bool:
     return ("SKU #" in upper or "SKU#" in upper) and "HSN#" in upper
 
 
-def _parse_nykaa_multiline_invoice(content: str) -> list[NormalizedProduct]:
-    """Parse Nykaa-style multi-line tax invoices (supporting optional pipe delimiters)."""
+def _parse_nykaa_multiline_invoice(
+    content: str,
+    *,
+    source_modality: SourceModality = "native_text",
+    ocr_confidence: float | None = None,
+) -> list[NormalizedProduct]:
+    """Parse Nykaa-style multi-line tax invoices with strict table-body gating (no header bleed)."""
     products: list[NormalizedProduct] = []
     desc_buffer: list[str] = []
+    in_table_body = False
+    saw_header_start = False
     in_item = False
     seen_sku = False
     seen_hsn = False
@@ -266,19 +272,55 @@ def _parse_nykaa_multiline_invoice(content: str) -> list[NormalizedProduct]:
         seen_sku = False
         seen_hsn = False
 
+    has_explicit_table_header = bool(
+        re.search(r"^\s*product\s+description\b", content, re.IGNORECASE | re.MULTILINE)
+    )
+    if not has_explicit_table_header:
+        in_table_body = True
+
     for raw_line in content.splitlines():
         cleaned_line = " ".join(raw_line.replace("|", " ").split()).strip()
         if not cleaned_line:
             continue
 
-        if _NYKAA_SKIP_LINE_RE.match(cleaned_line):
-            # Fee lines start a non-SKU block; clear buffer so they never leak into the next SKU.
-            if re.match(r"^(?:cod\s+charge|shipping\s*&\s*platform|giftwrap\s+charge)", cleaned_line, re.I):
-                _reset_block()
+        if _NYKAA_PAGE_BREAK_RE.match(cleaned_line):
+            in_table_body = False
+            saw_header_start = False
+            _reset_block()
             continue
 
-        sku_match = _NYKAA_SKU_RE.match(cleaned_line)
-        if sku_match:
+        if _NYKAA_TABLE_START_RE.match(cleaned_line):
+            in_table_body = False
+            saw_header_start = True
+            _reset_block()
+            continue
+
+        if saw_header_start:
+            if _NYKAA_HEADER_END_RE.match(cleaned_line):
+                in_table_body = True
+                saw_header_start = False
+                _reset_block()
+                continue
+            if _NYKAA_HEADER_FRAGMENT_RE.match(cleaned_line):
+                continue
+
+        if not in_table_body:
+            continue
+
+        if _NYKAA_HEADER_FRAGMENT_RE.match(cleaned_line):
+            continue
+
+        if _NYKAA_SUMMARY_STOP_RE.match(cleaned_line):
+            in_table_body = False
+            saw_header_start = False
+            _reset_block()
+            continue
+
+        if _NYKAA_FEE_RE.match(cleaned_line):
+            _reset_block()
+            continue
+
+        if _NYKAA_SKU_RE.match(cleaned_line):
             if desc_buffer:
                 in_item = True
                 seen_sku = True
@@ -290,7 +332,6 @@ def _parse_nykaa_multiline_invoice(content: str) -> list[NormalizedProduct]:
             if seen_sku:
                 seen_hsn = True
             else:
-                # HSN row without SKU# belongs to a non-SKU fee/charge row.
                 _reset_block()
             continue
 
@@ -312,6 +353,7 @@ def _parse_nykaa_multiline_invoice(content: str) -> list[NormalizedProduct]:
                 weight_value, weight_unit, pack_qty = _parse_size_and_pack("", description)
                 brand, product_name = _split_brand_and_name(description)
                 variant = _extract_variant_hint(description)
+                confidence = 0.88 if source_modality == "native_text" else (ocr_confidence or 0.70)
 
                 products.append(
                     NormalizedProduct(
@@ -323,20 +365,12 @@ def _parse_nykaa_multiline_invoice(content: str) -> list[NormalizedProduct]:
                         pack_quantity=pack_qty,
                         unit_cost=unit_cost,
                         mrp=None,
-                        extraction_confidence=0.88,
+                        extraction_confidence=confidence,
+                        source_modality=source_modality,
+                        ocr_confidence=ocr_confidence,
                     )
                 )
             _reset_block()
-            continue
-
-        # Ignore lines that look like tax column continuations or addresses.
-        if re.match(
-            r"^(?:punjab|delhi|india|patiala|mumbai|fssai|hsn|cgst|sgst|igst|nh-1|village)\b",
-            cleaned_line,
-            re.I,
-        ):
-            continue
-        if cleaned_line.startswith(":") or re.match(r"^\d{2}/\d{2}/\d{4}", cleaned_line):
             continue
 
         desc_buffer.append(cleaned_line)
@@ -354,7 +388,12 @@ def _is_order_summary_text(content: str) -> bool:
     return has_marker and has_currency
 
 
-def _parse_order_summary(content: str) -> list[NormalizedProduct]:
+def _parse_order_summary(
+    content: str,
+    *,
+    source_modality: SourceModality = "order_summary",
+    ocr_confidence: float | None = None,
+) -> list[NormalizedProduct]:
     """Best-effort parser for consumer/quick-commerce order summaries (e.g., Amazon Now)."""
     cleaned_lines: list[str] = []
     for raw_line in content.splitlines():
@@ -376,7 +415,6 @@ def _parse_order_summary(content: str) -> list[NormalizedProduct]:
     while idx < len(cleaned_lines):
         name_line = cleaned_lines[idx]
         if _INLINE_PRICE_RE.search(name_line):
-            # Handle single-line compact entry like "Sprite Soft Drink 2 L • 1 unit ₹85 ₹100".
             prices = [Decimal(m.replace(",", "")) for m in _INLINE_PRICE_RE.findall(name_line)]
             text_part = _INLINE_PRICE_RE.sub("", name_line).strip(" |•-")
             if text_part and prices:
@@ -390,6 +428,9 @@ def _parse_order_summary(content: str) -> list[NormalizedProduct]:
                 item_label = _WEIGHT_RE.sub("", text_part)
                 item_label = _QTY_UNIT_LINE_RE.sub("", item_label).strip(" |•-,")
                 brand, product_name = _split_brand_and_name(item_label or text_part)
+                base_conf = 0.65 if has_weight else 0.55
+                if ocr_confidence is not None:
+                    base_conf = min(base_conf, ocr_confidence)
                 products.append(
                     NormalizedProduct(
                         brand=brand,
@@ -400,14 +441,16 @@ def _parse_order_summary(content: str) -> list[NormalizedProduct]:
                         pack_quantity=pack_qty,
                         unit_cost=paid_price,
                         mrp=mrp,
-                        extraction_confidence=0.65 if has_weight else 0.55,
+                        extraction_confidence=base_conf,
+                        source_modality=source_modality,
+                        ocr_confidence=ocr_confidence,
                     )
                 )
             idx += 1
             continue
 
         size_line = ""
-        prices: list[Decimal] = []
+        prices = []
         cursor = idx + 1
         while cursor < len(cleaned_lines):
             candidate = cleaned_lines[cursor]
@@ -418,7 +461,6 @@ def _parse_order_summary(content: str) -> list[NormalizedProduct]:
                 if remainder and not size_line:
                     size_line = remainder
                 cursor += 1
-                # Stop collecting once we have seen dual prices or next non-price item starts.
                 if len(prices) >= 2:
                     break
                 continue
@@ -437,6 +479,9 @@ def _parse_order_summary(content: str) -> list[NormalizedProduct]:
             if qty_match and pack_qty == 1:
                 pack_qty = max(1, int(qty_match.group("qty")))
             brand, product_name = _split_brand_and_name(name_line)
+            base_conf = 0.65 if has_weight else 0.55
+            if ocr_confidence is not None:
+                base_conf = min(base_conf, ocr_confidence)
             products.append(
                 NormalizedProduct(
                     brand=brand,
@@ -447,7 +492,9 @@ def _parse_order_summary(content: str) -> list[NormalizedProduct]:
                     pack_quantity=pack_qty,
                     unit_cost=paid_price,
                     mrp=mrp,
-                    extraction_confidence=0.65 if has_weight else 0.55,
+                    extraction_confidence=base_conf,
+                    source_modality=source_modality,
+                    ocr_confidence=ocr_confidence,
                 )
             )
             idx = cursor
@@ -456,27 +503,6 @@ def _parse_order_summary(content: str) -> list[NormalizedProduct]:
         idx += 1
 
     return products
-
-
-def _run_cpu_pdf_ocr(data: bytes) -> str:
-    """Opt-in CPU-only OCR fallback gated by ENABLE_PDF_OCR=true."""
-    try:
-        import pypdfium2 as pdfium  # type: ignore[import-not-found]
-        import pytesseract  # type: ignore[import-not-found]
-    except ImportError as exc:
-        raise InvoiceParseError(
-            "ocr_unavailable",
-            "ENABLE_PDF_OCR=true, but optional CPU OCR dependencies (pypdfium2, pytesseract) are not installed.",
-            status_code=400,
-        ) from exc
-
-    document = pdfium.PdfDocument(data)
-    pages_text: list[str] = []
-    for page_index in range(len(document)):
-        bitmap = document[page_index].render(scale=2.0)
-        pil_image = bitmap.to_pil()
-        pages_text.append(pytesseract.image_to_string(pil_image) or "")
-    return "\n".join(pages_text).strip()
 
 
 def parse_csv_invoice(content: str) -> list[NormalizedProduct]:
@@ -499,6 +525,8 @@ def parse_csv_invoice(content: str) -> list[NormalizedProduct]:
             conf_raw = row.get("extraction_confidence") or "0.95"
             pack_raw = row.get("pack_quantity") or "1"
             variant = row.get("variant_or_shade") or None
+            modality_raw = row.get("source_modality") or "csv"
+            ocr_conf_raw = row.get("ocr_confidence")
             products.append(
                 NormalizedProduct(
                     brand=row["brand"],
@@ -510,6 +538,8 @@ def parse_csv_invoice(content: str) -> list[NormalizedProduct]:
                     unit_cost=unit_cost,
                     mrp=mrp,
                     extraction_confidence=float(conf_raw),
+                    source_modality=modality_raw,  # type: ignore[arg-type]
+                    ocr_confidence=float(ocr_conf_raw) if ocr_conf_raw else None,
                 )
             )
             continue
@@ -531,6 +561,7 @@ def parse_csv_invoice(content: str) -> list[NormalizedProduct]:
                 rate_text=rate,
                 mrp_text=mrp_text,
                 confidence=0.88,
+                source_modality="csv",
             )
         )
 
@@ -539,10 +570,19 @@ def parse_csv_invoice(content: str) -> list[NormalizedProduct]:
     return products
 
 
-def parse_txt_invoice(content: str) -> list[NormalizedProduct]:
+def parse_txt_invoice(
+    content: str,
+    *,
+    source_modality: SourceModality = "native_text",
+    ocr_confidence: float | None = None,
+) -> list[NormalizedProduct]:
     """Parse Nykaa multi-line invoices, pipe/whitespace supplier invoices, or order summaries."""
     if _is_nykaa_multiline_invoice(content):
-        nykaa_items = _parse_nykaa_multiline_invoice(content)
+        nykaa_items = _parse_nykaa_multiline_invoice(
+            content,
+            source_modality=source_modality,
+            ocr_confidence=ocr_confidence,
+        )
         if nykaa_items:
             return nykaa_items
 
@@ -561,7 +601,9 @@ def parse_txt_invoice(content: str) -> list[NormalizedProduct]:
                         size_text=parts[3],
                         rate_text=parts[5],
                         mrp_text=parts[6],
-                        confidence=0.85,
+                        confidence=0.85 if ocr_confidence is None else min(0.85, ocr_confidence),
+                        source_modality=source_modality,
+                        ocr_confidence=ocr_confidence,
                     )
                 )
                 continue
@@ -574,7 +616,9 @@ def parse_txt_invoice(content: str) -> list[NormalizedProduct]:
                     size_text=match.group("size"),
                     rate_text=match.group("rate"),
                     mrp_text=match.group("mrp"),
-                    confidence=0.85,
+                    confidence=0.85 if ocr_confidence is None else min(0.85, ocr_confidence),
+                    source_modality=source_modality,
+                    ocr_confidence=ocr_confidence,
                 )
             )
 
@@ -582,7 +626,14 @@ def parse_txt_invoice(content: str) -> list[NormalizedProduct]:
         return products
 
     if _is_order_summary_text(content):
-        summary_items = _parse_order_summary(content)
+        summary_modality: SourceModality = (
+            source_modality if source_modality in {"scanned_pdf", "handwritten"} else "order_summary"
+        )
+        summary_items = _parse_order_summary(
+            content,
+            source_modality=summary_modality,
+            ocr_confidence=ocr_confidence,
+        )
         if summary_items:
             return summary_items
 
@@ -594,7 +645,7 @@ def parse_txt_invoice(content: str) -> list[NormalizedProduct]:
 
 
 def parse_pdf_invoice(data: bytes) -> list[NormalizedProduct]:
-    """Extract text from a PDF upload with explicit encryption and scanned-PDF diagnostics."""
+    """Extract text from a PDF upload with explicit encryption and scanned-PDF OCR routing."""
     if not data:
         raise InvoiceParseError("empty_file", "PDF invoice upload is empty.", status_code=400)
 
@@ -634,24 +685,62 @@ def parse_pdf_invoice(data: bytes) -> list[NormalizedProduct]:
                 "PDF contained no extractable text (scanned/image PDF). Enable OCR or upload CSV/TXT.",
                 status_code=400,
             )
-        combined_text = _run_cpu_pdf_ocr(data)
-        if not combined_text:
+        page_images = render_pdf_pages_to_images(data)
+        cleaned_images = [preprocess_image(img, mode="scanned")[0] for img in page_images]
+        ocr_result = run_ocr(cleaned_images)
+        if not ocr_result.text:
             raise InvoiceParseError(
                 "scanned_pdf",
                 "PDF contained no extractable text (scanned/image PDF). Enable OCR or upload CSV/TXT.",
                 status_code=400,
             )
+        return parse_txt_invoice(
+            ocr_result.text,
+            source_modality=ocr_result.detected_modality,
+            ocr_confidence=ocr_result.confidence,
+        )
 
-    return parse_txt_invoice(combined_text)
+    return parse_txt_invoice(combined_text, source_modality="native_text")
+
+
+def parse_image_invoice(data: bytes, *, filename: str = "") -> list[NormalizedProduct]:
+    """Preprocess and OCR a photographed or handwritten invoice image."""
+    if not data:
+        raise InvoiceParseError("empty_file", "Uploaded image file is empty.", status_code=400)
+    try:
+        image = Image.open(io.BytesIO(data))
+        image.load()
+    except (UnidentifiedImageError, OSError) as exc:
+        raise InvoiceParseError(
+            "corrupt_image",
+            f"Image file could not be read: {exc}",
+            status_code=422,
+        ) from exc
+
+    is_handwritten = "handwrit" in filename.lower()
+    mode = "handwritten" if is_handwritten else "photo"
+    cleaned, _ = preprocess_image(image, mode=mode)
+    ocr_result = run_ocr([cleaned], is_handwritten_hint=is_handwritten)
+    if not ocr_result.text:
+        raise InvoiceParseError(
+            "ocr_empty",
+            "OCR extracted no text from the uploaded image.",
+            status_code=422,
+        )
+    return parse_txt_invoice(
+        ocr_result.text,
+        source_modality=ocr_result.detected_modality,
+        ocr_confidence=ocr_result.confidence,
+    )
 
 
 def parse_invoice_upload(filename: str, data: bytes) -> list[NormalizedProduct]:
-    """Dispatch invoice upload bytes by file extension (.csv, .txt, .pdf)."""
+    """Dispatch invoice upload bytes by file extension (.csv, .txt, .pdf, .png, .jpg, .jpeg)."""
     ext = Path(filename or "").suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
         raise InvoiceParseError(
             "unsupported_file_type",
-            f"Unsupported file type '{ext or 'unknown'}'. Expected one of: .csv, .txt, .pdf.",
+            f"Unsupported file type '{ext or 'unknown'}'. Expected one of: .csv, .txt, .pdf, .png, .jpg, .jpeg.",
             status_code=400,
         )
     if not data or not data.strip():
@@ -659,17 +748,21 @@ def parse_invoice_upload(filename: str, data: bytes) -> list[NormalizedProduct]:
 
     if ext == ".pdf":
         return parse_pdf_invoice(data)
+    if ext in IMAGE_EXTENSIONS:
+        return parse_image_invoice(data, filename=filename)
 
     text = data.decode("utf-8", errors="replace")
     if ext == ".csv":
         return parse_csv_invoice(text)
-    return parse_txt_invoice(text)
+    return parse_txt_invoice(text, source_modality="native_text")
 
 
 __all__ = [
+    "IMAGE_EXTENSIONS",
     "InvoiceParseError",
     "SUPPORTED_EXTENSIONS",
     "parse_csv_invoice",
+    "parse_image_invoice",
     "parse_invoice_upload",
     "parse_pdf_invoice",
     "parse_txt_invoice",

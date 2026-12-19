@@ -426,3 +426,72 @@ https://www.amazon.in/tez/browse/orderTracking?cpbrand=qqfsWw8RkO&orderID=408-73
     assert cookie_product["pack_quantity"] == 2
     assert Decimal(cookie_product["unit_cost"]) == Decimal("60")
     assert Decimal(cookie_product["mrp"]) == Decimal("70")
+
+
+def test_nykaa_header_bleed_stripped_before_first_item(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    nykaa_text = """
+Registered Address for Any Vendor Pvt Ltd
+123 Arbitrary Tower, Some Road, Mumbai-400001
+Random Customer Name
+456 Unknown Sector 99, Gurgaon, Haryana - 122001
+Order# : NYK-99999999
+Date : 19/12/2026
+PAGE 1 / 2
+Product Description SALE
+PRICE
+QTY DISC CGST SGST/UGST IGST NET
+AMT
+Rate Amt Rate Amt Rate Amt
+Lakme Forever Matte
+Lipstick, Red Wine(4.5gm)
+SKU # 8901030777110
+HSN# : 33041000
+263.00 2 13.42 0.00 0.00 0.00 0.00 18.00 78.19 512.58
+"""
+
+    class HeaderPdfReader:
+        def __init__(self, _stream: object) -> None:
+            self.is_encrypted = False
+            self.pages = [SimpleNamespace(extract_text=lambda: nykaa_text)]
+
+    monkeypatch.setattr("src.ingestion.parser.PdfReader", HeaderPdfReader)
+    items = parse_pdf_invoice(b"%PDF-1.4 header-bleed")
+
+    assert len(items) == 1
+    first = items[0]
+    assert first.brand == "Lakme"
+    assert "Random Customer" not in first.product_name
+    assert "Unknown Sector" not in first.product_name
+    assert "PRICE" not in first.product_name
+    assert first.source_modality == "native_text"
+
+
+def test_handwritten_and_low_ocr_confidence_force_needs_review(
+    api_client: tuple[TestClient, Path],
+) -> None:
+    client, _ = api_client
+    csv_bytes = (
+        "brand,product_name,variant_or_shade,net_weight_value,net_weight_unit,pack_quantity,unit_cost,mrp,extraction_confidence,source_modality,ocr_confidence\n"
+        "Maybelline,Fit Me Matte+Poreless Liquid Foundation,128 Warm Nude,30,ml,1,415.00,649.00,0.98,handwritten,0.95\n"
+        "Maybelline,Fit Me Matte+Poreless Liquid Foundation,128 Warm Nude,30,ml,1,415.00,649.00,0.98,scanned_pdf,0.62\n"
+    ).encode("utf-8")
+
+    response = client.post(
+        "/api/v1/invoices/process",
+        files={"file": ("ocr_review.csv", csv_bytes, "text/csv")},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total_items"] == 2
+    assert body["matched_count"] == 0
+    assert body["review_queued_count"] == 2
+
+    reasons_0 = body["items"][0]["resolution"]["review_reasons"]
+    reasons_1 = body["items"][1]["resolution"]["review_reasons"]
+    assert "handwritten_requires_review" in reasons_0
+    assert "low_ocr_confidence" in reasons_1
+    assert body["items"][0]["product"]["source_modality"] == "handwritten"
+    assert body["items"][1]["product"]["ocr_confidence"] == 0.62
+

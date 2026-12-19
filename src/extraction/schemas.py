@@ -10,6 +10,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 WeightUnit = Literal["g", "ml", "kg", "l", "pcs"]
+SourceModality = Literal["native_text", "csv", "scanned_pdf", "order_summary", "handwritten"]
 
 _PLAIN_NUMERIC_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
 
@@ -154,6 +155,8 @@ class NormalizedProduct(BaseModel):
     unit_cost: NonNegativeMoney
     mrp: PositiveMoney | None = None
     extraction_confidence: StrictFloatNoBool = Field(..., ge=0.0, le=1.0, allow_inf_nan=False)
+    source_modality: SourceModality = "native_text"
+    ocr_confidence: StrictFloatNoBool | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
 
     @field_validator("net_weight_unit", mode="before")
     @classmethod
@@ -171,5 +174,6 @@ class NormalizedProduct(BaseModel):
 __all__ = [
     "InvoiceLineItem",
     "NormalizedProduct",
+    "SourceModality",
     "WeightUnit",
 ]

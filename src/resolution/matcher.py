@@ -441,6 +441,23 @@ class HybridSKUMatcher:
         else:
             decision = "MATCH"
 
+        if normalized_product.source_modality == "handwritten":
+            if "handwritten_requires_review" not in reasons:
+                reasons.append("handwritten_requires_review")
+            confidence = min(confidence, MAX_MISMATCH_CAP)
+            if decision == "MATCH":
+                decision = "NEEDS_REVIEW"
+
+        if (
+            normalized_product.ocr_confidence is not None
+            and normalized_product.ocr_confidence < MATCH_THRESHOLD
+        ):
+            if "low_ocr_confidence" not in reasons:
+                reasons.append("low_ocr_confidence")
+            confidence = min(confidence, MAX_MISMATCH_CAP)
+            if decision == "MATCH":
+                decision = "NEEDS_REVIEW"
+
         return ResolutionResult(
             decision=decision,
             confidence=confidence,
