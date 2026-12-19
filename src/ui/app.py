@@ -53,6 +53,20 @@ def _fetch_xlsx_export(base_url: str, payload: dict[str, Any] | None = None) -> 
         return response.content
 
 
+def _deduplicate_review_queue(base_url: str) -> dict[str, Any]:
+    with httpx.Client(base_url=base_url, timeout=HTTP_TIMEOUT_SECONDS) as client:
+        response = client.post("/api/v1/review-queue/deduplicate")
+        response.raise_for_status()
+        return response.json()
+
+
+def _archive_review_queue(base_url: str) -> dict[str, Any]:
+    with httpx.Client(base_url=base_url, timeout=HTTP_TIMEOUT_SECONDS) as client:
+        response = client.delete("/api/v1/review-queue", params={"mode": "archive"})
+        response.raise_for_status()
+        return response.json()
+
+
 def main() -> None:
     st.set_page_config(
         page_title="Catalog & Pricing Intelligence Agent",
@@ -97,6 +111,7 @@ def main() -> None:
                     st.error(f"Request failed: {exc}")
                 else:
                     st.session_state["last_invoice_result"] = result
+                    st.rerun()
 
         result = st.session_state.get("last_invoice_result")
         if result:
@@ -199,6 +214,30 @@ def main() -> None:
             st.error(f"Could not load review queue: {exc}")
         else:
             st.metric("Pending Items", queue.get("count", 0))
+            m_col1, m_col2 = st.columns(2)
+            with m_col1:
+                if st.button("Deduplicate Queue", use_container_width=True):
+                    try:
+                        summary = _deduplicate_review_queue(API_BASE_URL)
+                        st.success(
+                            f"Deduplicated: removed {summary.get('removed_duplicates', 0)} "
+                            f"duplicate(s) ({summary.get('after_count', 0)} remaining)."
+                        )
+                        st.rerun()
+                    except httpx.HTTPError as exc:
+                        st.error(f"Deduplication failed: {exc}")
+            with m_col2:
+                if st.button("Archive Stale Queue", use_container_width=True):
+                    try:
+                        summary = _archive_review_queue(API_BASE_URL)
+                        st.success(
+                            f"Archived {summary.get('affected_count', 0)} item(s) to "
+                            f"`{summary.get('archive_path')}`."
+                        )
+                        st.rerun()
+                    except httpx.HTTPError as exc:
+                        st.error(f"Archive failed: {exc}")
+
             q_col1, q_col2 = st.columns(2)
             with q_col1:
                 try:

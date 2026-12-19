@@ -8,3 +8,4 @@ tests/
 data/chroma_db/*
 !data/chroma_db/.gitkeep
 data/review_queue/*.json
+data/review_queue/archive/

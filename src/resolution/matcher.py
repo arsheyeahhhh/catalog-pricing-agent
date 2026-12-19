@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import json
 import math
 import re
+import shutil
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal
-from uuid import uuid4
+from typing import Any, Literal
 
 import chromadb
 from chromadb.api.types import Documents, EmbeddingFunction, Embeddings
@@ -277,8 +279,11 @@ class HybridSKUMatcher:
         collection_name: str = DEFAULT_COLLECTION_NAME,
         embedding_function: EmbeddingFunction[Documents] | None = None,
         use_ephemeral_chroma: bool = False,
+        force_rebuild: bool = False,
     ) -> None:
-        self.catalog: list[CatalogRecord] = load_master_catalog(catalog_path)
+        self._catalog_path = Path(catalog_path)
+        self._collection_name = collection_name
+        self.catalog: list[CatalogRecord] = load_master_catalog(self._catalog_path)
         self._records_by_sku: dict[str, CatalogRecord] = {r.sku_id: r for r in self.catalog}
         self._documents: list[str] = [_catalog_search_text(r) for r in self.catalog]
         self._tokenized_docs: list[list[str]] = [_tokenize(doc) for doc in self._documents]
@@ -292,18 +297,40 @@ class HybridSKUMatcher:
             persist_path.mkdir(parents=True, exist_ok=True)
             self._chroma_client = chromadb.PersistentClient(path=str(persist_path))
 
-        # Rebuild collection deterministically from catalog records so updates stay in sync.
+        self._collection = self._sync_collection(force_rebuild=force_rebuild)
+
+    def _sync_collection(self, *, force_rebuild: bool = False) -> Any:
+        expected_ids = {r.sku_id for r in self.catalog}
+        if not force_rebuild:
+            try:
+                existing = self._chroma_client.get_collection(
+                    name=self._collection_name,
+                    embedding_function=self._embedding_fn,
+                )
+                metadata = getattr(existing, "metadata", None) or {}
+                if metadata.get("hnsw:space") == "cosine" and existing.count() == len(self.catalog):
+                    stored_ids = set(existing.get(include=[]).get("ids", []))
+                    if stored_ids == expected_ids:
+                        sample = existing.get(limit=1, include=["embeddings"])
+                        embeddings = sample.get("embeddings")
+                        if embeddings is not None and len(embeddings) > 0:
+                            probe = self._embedding_fn(["dimension probe"])
+                            if len(embeddings[0]) == len(probe[0]):
+                                return existing
+            except Exception:
+                pass
+
         try:
-            self._chroma_client.delete_collection(name=collection_name)
+            self._chroma_client.delete_collection(name=self._collection_name)
         except Exception:
             pass
 
-        self._collection = self._chroma_client.create_collection(
-            name=collection_name,
+        collection = self._chroma_client.create_collection(
+            name=self._collection_name,
             embedding_function=self._embedding_fn,
             metadata={"hnsw:space": "cosine"},
         )
-        self._collection.add(
+        collection.add(
             ids=[r.sku_id for r in self.catalog],
             documents=self._documents,
             metadatas=[
@@ -316,6 +343,17 @@ class HybridSKUMatcher:
                 for r in self.catalog
             ],
         )
+        return collection
+
+    def rebuild_index(self) -> int:
+        """Reload the master catalog CSV and rebuild both BM25 and ChromaDB indexes."""
+        self.catalog = load_master_catalog(self._catalog_path)
+        self._records_by_sku = {r.sku_id: r for r in self.catalog}
+        self._documents = [_catalog_search_text(r) for r in self.catalog]
+        self._tokenized_docs = [_tokenize(doc) for doc in self._documents]
+        self._bm25 = BM25Okapi(self._tokenized_docs)
+        self._collection = self._sync_collection(force_rebuild=True)
+        return int(self._collection.count())
 
     def _compute_bm25_scores(self, query_text: str) -> dict[str, float]:
         """Compute bounded [0, 1] BM25 scores normalized against ideal query self-match."""
@@ -485,32 +523,165 @@ def resolve_sku(
     return matcher.resolve(normalized_product, top_k=top_k)
 
 
+def _review_slug(brand: str, product_name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", f"{brand}-{product_name}".lower()).strip("-")[:40] or "item"
+
+
+def compute_review_item_key(product: NormalizedProduct | dict[str, Any]) -> str:
+    """Compute a deterministic SHA-256 item key so re-uploads upsert rather than duplicate."""
+    data = product.model_dump(mode="json") if isinstance(product, NormalizedProduct) else dict(product)
+
+    def _norm_str(val: Any) -> str:
+        return " ".join(str(val or "").strip().lower().split())
+
+    def _norm_num(val: Any) -> str:
+        if val is None or val == "":
+            return ""
+        try:
+            return _format_decimal_compact(Decimal(str(val)))
+        except Exception:
+            return str(val).strip()
+
+    canonical = "|".join(
+        [
+            _norm_str(data.get("brand")),
+            _norm_str(data.get("product_name")),
+            _norm_str(data.get("variant_or_shade")),
+            _norm_num(data.get("net_weight_value")),
+            _norm_str(data.get("net_weight_unit")),
+            str(data.get("pack_quantity") or 1),
+            _norm_num(data.get("unit_cost")),
+            _norm_num(data.get("mrp")),
+            _norm_str(data.get("source_modality") or "native_text"),
+        ]
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
 def route_to_review_queue(
     result: ResolutionResult,
     product: NormalizedProduct,
     *,
     queue_dir: Path | str = DEFAULT_REVIEW_QUEUE_DIR,
 ) -> Path | None:
-    """Persist low-confidence or new-SKU resolution results to data/review_queue/ as JSON."""
+    """Upsert low-confidence or new-SKU results into data/review_queue/ by deterministic item_key."""
     if result.decision == "MATCH":
         return None
 
     target_dir = Path(queue_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
-    slug = re.sub(r"[^a-z0-9]+", "-", f"{product.brand}-{product.product_name}".lower()).strip("-")
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    filename = f"{timestamp}_{slug[:40]}_{uuid4().hex[:8]}.json"
-    out_path = target_dir / filename
+    item_key = compute_review_item_key(product)
+    slug = _review_slug(product.brand, product.product_name)
+    out_path = target_dir / f"review_{item_key}_{slug}.json"
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    created_at = now_iso
+    occurrence_count = 1
+    if out_path.exists():
+        try:
+            existing = json.loads(out_path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                created_at = str(existing.get("created_at") or now_iso)
+                occurrence_count = int(existing.get("occurrence_count", 1)) + 1
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
 
     payload = {
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "item_key": item_key,
+        "occurrence_count": occurrence_count,
+        "created_at": created_at,
+        "updated_at": now_iso,
         "product": product.model_dump(mode="json"),
         "resolution": result.model_dump(mode="json"),
     }
-    import json
-
     out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return out_path
+
+
+def deduplicate_review_queue(
+    queue_dir: Path | str = DEFAULT_REVIEW_QUEUE_DIR,
+) -> dict[str, int]:
+    """Collapse legacy timestamped/duplicate JSON entries into canonical item_key files."""
+    target_dir = Path(queue_dir)
+    if not target_dir.exists():
+        return {"before_count": 0, "after_count": 0, "removed_duplicates": 0}
+
+    json_files = sorted(
+        (p for p in target_dir.glob("*.json") if p.is_file()),
+        key=lambda p: p.name,
+    )
+    before_count = len(json_files)
+    grouped: dict[str, list[tuple[Path, dict[str, Any]]]] = {}
+
+    for path in json_files:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict) or "product" not in payload or "resolution" not in payload:
+            continue
+        item_key = str(payload.get("item_key") or compute_review_item_key(payload["product"]))
+        grouped.setdefault(item_key, []).append((path, payload))
+
+    for item_key, entries in grouped.items():
+        # Pick the newest record for metadata while preserving earliest created_at and total count.
+        entries.sort(key=lambda pair: str(pair[1].get("updated_at") or pair[1].get("created_at") or pair[0].name))
+        _, latest_payload = entries[-1]
+        earliest_created = min(
+            str(pair[1].get("created_at") or "") for pair in entries if pair[1].get("created_at")
+        ) if any(pair[1].get("created_at") for pair in entries) else datetime.now(timezone.utc).isoformat()
+        total_occurrences = sum(int(pair[1].get("occurrence_count", 1)) for pair in entries)
+
+        product_data = latest_payload["product"]
+        slug = _review_slug(str(product_data.get("brand") or ""), str(product_data.get("product_name") or ""))
+        canonical_path = target_dir / f"review_{item_key}_{slug}.json"
+        merged_payload = {
+            "item_key": item_key,
+            "occurrence_count": total_occurrences,
+            "created_at": earliest_created,
+            "updated_at": str(latest_payload.get("updated_at") or latest_payload.get("created_at") or earliest_created),
+            "product": product_data,
+            "resolution": latest_payload["resolution"],
+        }
+        canonical_path.write_text(json.dumps(merged_payload, indent=2), encoding="utf-8")
+
+        for old_path, _ in entries:
+            if old_path.resolve() != canonical_path.resolve() and old_path.exists():
+                old_path.unlink()
+
+    after_count = sum(1 for p in target_dir.glob("*.json") if p.is_file())
+    return {
+        "before_count": before_count,
+        "after_count": after_count,
+        "removed_duplicates": max(0, before_count - after_count),
+    }
+
+
+def clear_or_archive_review_queue(
+    queue_dir: Path | str = DEFAULT_REVIEW_QUEUE_DIR,
+    *,
+    mode: Literal["archive", "clear"] = "archive",
+) -> dict[str, object]:
+    """Archive (default) or delete top-level JSON files in data/review_queue/."""
+    target_dir = Path(queue_dir)
+    if not target_dir.exists():
+        return {"mode": mode, "affected_count": 0, "archive_path": None}
+
+    json_files = [p for p in target_dir.glob("*.json") if p.is_file()]
+    if not json_files:
+        return {"mode": mode, "affected_count": 0, "archive_path": None}
+
+    if mode == "archive":
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        archive_dir = target_dir / "archive" / stamp
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        for path in json_files:
+            shutil.move(str(path), str(archive_dir / path.name))
+        return {"mode": "archive", "affected_count": len(json_files), "archive_path": str(archive_dir)}
+
+    for path in json_files:
+        path.unlink()
+    return {"mode": "clear", "affected_count": len(json_files), "archive_path": None}
 
 
 __all__ = [
@@ -524,6 +695,9 @@ __all__ = [
     "ResolutionResult",
     "SEMANTIC_WEIGHT",
     "SKUCandidate",
+    "clear_or_archive_review_queue",
+    "compute_review_item_key",
+    "deduplicate_review_queue",
     "load_master_catalog",
     "resolve_sku",
     "route_to_review_queue",

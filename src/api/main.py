@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import asynccontextmanager
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, AsyncIterator, Literal
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import Response
@@ -14,16 +15,36 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from src.export.analytics_export import (
     ANALYTICS_SUMMARY_COLUMNS,
+    BRAND_SUMMARY_COLUMNS,
     LINE_ITEMS_COLUMNS,
     REVIEW_QUEUE_COLUMNS,
     build_analytics_summary_rows,
+    build_brand_summary_rows,
     build_line_items_rows,
     build_review_queue_rows,
     export_to_csv_bytes,
     export_to_xlsx_bytes,
 )
 from src.extraction.schemas import NormalizedProduct
-from src.ingestion.parser import InvoiceParseError, SUPPORTED_EXTENSIONS, parse_invoice_upload
+from src.ingestion.parser import (
+    InvoiceParseError,
+    SUPPORTED_EXTENSIONS,
+    get_max_upload_bytes,
+    parse_invoice_upload,
+)
+
+ALLOWED_UPLOAD_MIME_TYPES = {
+    "",
+    "application/octet-stream",
+    "text/csv",
+    "application/csv",
+    "application/vnd.ms-excel",
+    "text/plain",
+    "application/pdf",
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+}
 from src.pricing.calculator import AnomalyFlag, PricingResult
 from src.resolution.matcher import (
     DEFAULT_CATALOG_PATH,
@@ -31,6 +52,8 @@ from src.resolution.matcher import (
     DEFAULT_REVIEW_QUEUE_DIR,
     HybridSKUMatcher,
     ResolutionResult,
+    clear_or_archive_review_queue,
+    deduplicate_review_queue,
     load_master_catalog,
 )
 from src.resolution.workflow import WorkflowStatus, run_pricing_workflow
@@ -93,9 +116,32 @@ class ReviewQueueEntry(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     filename: str
+    item_key: str | None = None
+    occurrence_count: int = Field(default=1, ge=1)
     created_at: str | None = None
+    updated_at: str | None = None
     product: dict[str, Any]
     resolution: dict[str, Any]
+
+
+class DeduplicateResponse(BaseModel):
+    """Result summary for review-queue deduplication."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    before_count: int = Field(..., ge=0)
+    after_count: int = Field(..., ge=0)
+    removed_duplicates: int = Field(..., ge=0)
+
+
+class ReviewQueueResetResponse(BaseModel):
+    """Result summary for archiving or clearing stale review-queue files."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["archive", "clear"]
+    affected_count: int = Field(..., ge=0)
+    archive_path: str | None = None
 
 
 class InvoiceProcessResponse(BaseModel):
@@ -148,7 +194,10 @@ def _read_review_queue_file(path: Path) -> ReviewQueueEntry:
         raise ValueError(f"Unexpected review queue JSON structure in {path.name}.")
     return ReviewQueueEntry(
         filename=path.name,
+        item_key=payload.get("item_key"),
+        occurrence_count=int(payload.get("occurrence_count", 1)),
         created_at=payload.get("created_at"),
+        updated_at=payload.get("updated_at"),
         product=payload["product"],
         resolution=payload["resolution"],
     )
@@ -160,14 +209,25 @@ def create_app(
     catalog_path: Path | str | None = None,
     chroma_dir: Path | str | None = None,
     review_queue_dir: Path | str | None = None,
+    auto_hydrate: bool = True,
 ) -> FastAPI:
     """Create and configure the FastAPI application."""
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        if application.state.matcher is None and application.state.auto_hydrate:
+            if application.state.catalog_path.exists():
+                _get_or_init_matcher(application)
+        yield
+
     application = FastAPI(
         title="Automated E-Commerce Catalog & Pricing Intelligence Agent",
         version="0.1.0",
+        lifespan=lifespan,
     )
 
     application.state.matcher = matcher
+    application.state.auto_hydrate = auto_hydrate
     application.state.catalog_path = Path(
         catalog_path or os.getenv("MASTER_CATALOG_PATH", str(DEFAULT_CATALOG_PATH))
     )
@@ -197,6 +257,9 @@ def create_app(
     @application.get("/health", response_model=HealthResponse)
     def health() -> HealthResponse:
         active_matcher: HybridSKUMatcher | None = application.state.matcher
+        if active_matcher is None and application.state.auto_hydrate and application.state.catalog_path.exists():
+            active_matcher = _get_or_init_matcher(application)
+
         if active_matcher is not None:
             catalog_count = len(active_matcher.catalog)
             index_count = int(active_matcher._collection.count())
@@ -215,6 +278,17 @@ def create_app(
             review_queue_count=_count_review_queue_files(application.state.review_queue_dir),
         )
 
+    @application.post("/api/v1/index/rebuild", response_model=HealthResponse)
+    def rebuild_index() -> HealthResponse:
+        active_matcher = _get_or_init_matcher(application)
+        index_count = active_matcher.rebuild_index()
+        return HealthResponse(
+            status="ok",
+            catalog_count=len(active_matcher.catalog),
+            index_count=index_count,
+            review_queue_count=_count_review_queue_files(application.state.review_queue_dir),
+        )
+
     @application.post("/api/v1/invoices/process", response_model=InvoiceProcessResponse)
     async def process_invoice(file: UploadFile = File(...)) -> InvoiceProcessResponse:
         filename = file.filename or "upload"
@@ -228,11 +302,30 @@ def create_app(
                 },
             )
 
+        content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
+        if content_type not in ALLOWED_UPLOAD_MIME_TYPES:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error_code": "unsupported_mime_type",
+                    "message": f"Unsupported MIME type '{content_type}'.",
+                },
+            )
+
         content = await file.read()
         if not content:
             raise HTTPException(
                 status_code=400,
                 detail={"error_code": "empty_file", "message": "Uploaded invoice file is empty."},
+            )
+        max_bytes = get_max_upload_bytes()
+        if len(content) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail={
+                    "error_code": "file_too_large",
+                    "message": f"Uploaded file exceeds maximum allowed size of {max_bytes} bytes.",
+                },
             )
 
         try:
@@ -351,9 +444,23 @@ def create_app(
             corrupted_files=corrupted,
         )
 
+    @application.post("/api/v1/review-queue/deduplicate", response_model=DeduplicateResponse)
+    def dedup_review_queue() -> DeduplicateResponse:
+        summary = deduplicate_review_queue(application.state.review_queue_dir)
+        return DeduplicateResponse(**summary)
+
+    @application.delete("/api/v1/review-queue", response_model=ReviewQueueResetResponse)
+    def reset_review_queue(
+        mode: Literal["archive", "clear"] = Query(default="archive"),
+    ) -> ReviewQueueResetResponse:
+        summary = clear_or_archive_review_queue(application.state.review_queue_dir, mode=mode)
+        return ReviewQueueResetResponse(**summary)
+
     @application.get("/api/v1/exports/csv")
     def export_csv(
-        scope: Literal["line_items", "analytics_summary", "review_queue"] = Query(default="line_items"),
+        scope: Literal["line_items", "analytics_summary", "brand_summary", "review_queue"] = Query(
+            default="line_items"
+        ),
     ) -> Response:
         queue_entries, _ = _collect_review_queue_entries()
         processed_items = application.state.last_processed_items
@@ -362,6 +469,10 @@ def create_app(
             rows = build_analytics_summary_rows(processed_items, queue_entries)
             columns = ANALYTICS_SUMMARY_COLUMNS
             out_name = "analytics_summary.csv"
+        elif scope == "brand_summary":
+            rows = build_brand_summary_rows(processed_items)
+            columns = BRAND_SUMMARY_COLUMNS
+            out_name = "brand_summary.csv"
         elif scope == "review_queue":
             rows = build_review_queue_rows(queue_entries)
             columns = REVIEW_QUEUE_COLUMNS
@@ -405,11 +516,13 @@ app = create_app()
 
 __all__ = [
     "AnomalySummary",
+    "DeduplicateResponse",
     "HealthResponse",
     "InvoiceProcessResponse",
     "MatchedSKUSummary",
     "ProcessedLineItemResponse",
     "ReviewQueueEntry",
+    "ReviewQueueResetResponse",
     "ReviewQueueResponse",
     "app",
     "create_app",

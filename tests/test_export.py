@@ -205,7 +205,7 @@ def test_csv_and_xlsx_export_preserve_decimal_fidelity_and_sheets() -> None:
 
     xlsx_bytes = export_to_xlsx_bytes(processed_items, review_items)
     wb = load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
-    assert wb.sheetnames == ["line_items", "analytics_summary", "review_queue"]
+    assert wb.sheetnames == ["line_items", "analytics_summary", "brand_summary", "review_queue"]
 
     summary_ws = wb["analytics_summary"]
     summary_map = {
@@ -214,7 +214,128 @@ def test_csv_and_xlsx_export_preserve_decimal_fidelity_and_sheets() -> None:
     }
     assert Decimal(str(summary_map["total_effective_unit_cost"])) == Decimal("0.30")
     assert wb["review_queue"].max_row == 2
+    assert wb["brand_summary"].max_row == 3
     assert wb["line_items"].max_row == 3
+
+
+def test_queued_items_backfill_cost_mrp_missing_and_brand_summary() -> None:
+    from src.export.analytics_export import (
+        BRAND_SUMMARY_COLUMNS,
+        NO_MRP_MARGIN_LABEL,
+        REVIEW_QUEUE_COLUMNS,
+        build_brand_summary_rows,
+        build_review_queue_rows,
+    )
+
+    queued_items = [
+        {
+            "product": {
+                "brand": "Lakme",
+                "product_name": "Forever Matte Lipstick",
+                "variant_or_shade": None,
+                "net_weight_value": Decimal("4.5"),
+                "net_weight_unit": "g",
+                "pack_quantity": 1,
+                "unit_cost": Decimal("256.29"),
+                "mrp": None,
+                "extraction_confidence": 0.88,
+                "source_modality": "native_text",
+                "ocr_confidence": None,
+            },
+            "resolution": {
+                "decision": "NEW_SKU",
+                "confidence": 0.3000,
+                "best_match": {"sku_id": "SKU-LAK-95-MR21"},
+                "review_reasons": ["no_credible_match", "missing_variant_or_shade"],
+            },
+            "pricing": None,
+            "final_status": "REVIEW_QUEUED",
+        },
+        {
+            "product": {
+                "brand": "Lakme",
+                "product_name": "Ultimate Glam Eye Liner",
+                "variant_or_shade": "Blue B2",
+                "net_weight_value": Decimal("9"),
+                "net_weight_unit": "ml",
+                "pack_quantity": 1,
+                "unit_cost": Decimal("167.61"),
+                "mrp": None,
+                "extraction_confidence": 0.88,
+                "source_modality": "native_text",
+                "ocr_confidence": None,
+            },
+            "resolution": {
+                "decision": "NEEDS_REVIEW",
+                "confidence": 0.6000,
+                "best_match": {"sku_id": "SKU-LAK-95-MP25"},
+                "review_reasons": ["confidence_below_threshold"],
+            },
+            "pricing": None,
+            "final_status": "REVIEW_QUEUED",
+        },
+    ]
+
+    line_rows = build_line_items_rows(queued_items)
+    assert line_rows[0]["effective_unit_cost"] == Decimal("256.29")
+    assert line_rows[0]["cost_source"] == "extracted_fallback"
+    assert line_rows[0]["mrp_missing"] is True
+    assert line_rows[1]["effective_unit_cost"] == Decimal("167.61")
+    assert line_rows[1]["mrp_missing"] is True
+
+    summary = {r["metric"]: r["value"] for r in build_analytics_summary_rows(queued_items, [])}
+    assert summary["missing_mrp_count"] == 2
+    assert summary["total_queued_unit_cost"] == Decimal("423.90")
+    assert summary["avg_queued_unit_cost"] == Decimal("211.95")
+    assert summary["unmatched_catalog_gap_count"] == 1
+    assert summary["avg_resolution_confidence"] == Decimal("0.4500")
+    assert summary["avg_gross_margin_pct"] == NO_MRP_MARGIN_LABEL
+
+    empty_summary = {r["metric"]: r["value"] for r in build_analytics_summary_rows([], [])}
+    assert empty_summary["avg_queued_unit_cost"] == Decimal("0.00")
+
+    brand_rows = build_brand_summary_rows(queued_items)
+    assert len(brand_rows) == 1
+    lakme = brand_rows[0]
+    assert list(lakme.keys()) == BRAND_SUMMARY_COLUMNS
+    assert lakme["brand"] == "Lakme"
+    assert lakme["line_count"] == 2
+    assert lakme["total_unit_cost"] == Decimal("423.90")
+    assert lakme["avg_unit_cost"] == Decimal("211.95")
+    assert lakme["avg_confidence"] == Decimal("0.4500")
+    assert lakme["missing_variant_count"] == 1
+    assert lakme["queued_count"] == 2
+    assert lakme["top_review_reason"] == "confidence_below_threshold"
+
+    review_entries = [
+        {
+            "filename": "a.json",
+            "item_key": "k1",
+            "occurrence_count": 2,
+            "created_at": "2026-12-19T00:00:00+00:00",
+            "updated_at": "2026-12-19T01:00:00+00:00",
+            "product": queued_items[0]["product"],
+            "resolution": queued_items[0]["resolution"],
+        },
+        {
+            "filename": "b.json",
+            "item_key": "k2",
+            "occurrence_count": 1,
+            "created_at": "2026-12-19T00:00:00+00:00",
+            "updated_at": "2026-12-19T00:00:00+00:00",
+            "product": {**queued_items[1]["product"], "source_modality": "handwritten"},
+            "resolution": {
+                **queued_items[1]["resolution"],
+                "review_reasons": ["handwritten_requires_review"],
+            },
+        },
+    ]
+    q_rows = build_review_queue_rows(review_entries)
+    assert list(q_rows[0].keys()) == REVIEW_QUEUE_COLUMNS
+    assert q_rows[0]["occurrence_count"] == 2
+    assert q_rows[0]["updated_at"] == "2026-12-19T01:00:00+00:00"
+    assert q_rows[0]["catalog_status"] == "CATALOG_GAP"
+    assert q_rows[1]["catalog_status"] == "PARSE_ERROR"
 
 
 def test_export_endpoints_return_valid_csv_and_xlsx(tmp_path: Path) -> None:
@@ -253,12 +374,48 @@ def test_export_endpoints_return_valid_csv_and_xlsx(tmp_path: Path) -> None:
     assert xlsx_get.status_code == 200
     assert "spreadsheetml.sheet" in xlsx_get.headers["content-type"]
     wb_get = load_workbook(io.BytesIO(xlsx_get.content))
-    assert wb_get.sheetnames == ["line_items", "analytics_summary", "review_queue"]
+    assert wb_get.sheetnames == ["line_items", "analytics_summary", "brand_summary", "review_queue"]
+
+    brand_csv = client.get("/api/v1/exports/csv", params={"scope": "brand_summary"})
+    assert brand_csv.status_code == 200
+    assert brand_csv.content.startswith(b"\xef\xbb\xbf")
+    assert "brand_summary.csv" in brand_csv.headers["content-disposition"]
+    brand_rows = list(csv.DictReader(io.StringIO(brand_csv.content.decode("utf-8-sig"))))
+    assert len(brand_rows) == 2
 
     xlsx_post = client.post("/api/v1/exports/xlsx", json=payload)
     assert xlsx_post.status_code == 200
     wb_post = load_workbook(io.BytesIO(xlsx_post.content))
-    assert wb_post.sheetnames == ["line_items", "analytics_summary", "review_queue"]
+    assert wb_post.sheetnames == ["line_items", "analytics_summary", "brand_summary", "review_queue"]
+
+
+def test_review_queue_export_deduplicates_duplicate_entries() -> None:
+    from src.export.analytics_export import REVIEW_QUEUE_COLUMNS, build_review_queue_rows
+
+    dup_entry = {
+        "filename": "dup_1.json",
+        "item_key": "abc123",
+        "created_at": "2026-12-19T00:00:00+00:00",
+        "product": {
+            "brand": "Lakme",
+            "product_name": "Forever Matte Lipstick",
+            "unit_cost": Decimal("256.29"),
+            "mrp": None,
+            "source_modality": "native_text",
+        },
+        "resolution": {
+            "decision": "NEW_SKU",
+            "confidence": 0.25,
+            "best_match": {"sku_id": "SKU-LAK-95-MR21"},
+            "review_reasons": ["no_credible_match"],
+        },
+    }
+    rows = build_review_queue_rows([dup_entry, {**dup_entry, "filename": "dup_2.json"}])
+    assert len(rows) == 1
+    csv_bytes = export_to_csv_bytes(rows, columns=REVIEW_QUEUE_COLUMNS)
+    parsed = list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8-sig"))))
+    assert len(parsed) == 1
+    assert parsed[0]["unit_cost"] == "256.29"
 
 
 @pytest.mark.ocr

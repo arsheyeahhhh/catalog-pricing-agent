@@ -233,7 +233,7 @@ def test_scanned_empty_pdf_returns_structured_400_when_ocr_disabled(
 
     assert response.status_code == 400
     detail = response.json()["detail"]
-    assert detail["error_code"] == "scanned_pdf"
+    assert detail["error_code"] == "ocr_disabled"
     assert "scanned/image PDF" in detail["message"]
 
 
@@ -494,4 +494,163 @@ def test_handwritten_and_low_ocr_confidence_force_needs_review(
     assert "low_ocr_confidence" in reasons_1
     assert body["items"][0]["product"]["source_modality"] == "handwritten"
     assert body["items"][1]["product"]["ocr_confidence"] == 0.62
+
+
+def test_nykaa_inline_reordered_header_does_not_bleed_nagar_or_billing_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Reproduces the exact pypdf extraction pattern that previously produced brand="nagar".
+    nykaa_text = """
+pragya
+g93 phase 6 G block aya
+nagar
+Billing State # : Punjab Place Of Supply : Delhi
+INVOICE # : CWH011415360 SOLD BY : CWH-NYKAA E-RETAIL LIMITED
+140401Patiala, Punjab, INDIA - 140401 Product Description SALE PRICE QTY DISC CGST SGST/UGST IGST NET AMT Rate Amt Rate Amt Rate Amt
+Maybelline New York
+Colossal Kajal Super
+Black, 2X Blacker & 2X
+Colossal, Matte Finish
+Kajal(0.35gm)
+SKU # 8901526301614
+HSN# : 33042000
+239.85 2 13.24 0.00 0.00 0.00 0.00 18.00 71.15 466.46
+"""
+
+    class ReorderedPdfReader:
+        def __init__(self, _stream: object) -> None:
+            self.is_encrypted = False
+            self.pages = [SimpleNamespace(extract_text=lambda: nykaa_text)]
+
+    monkeypatch.setattr("src.ingestion.parser.PdfReader", ReorderedPdfReader)
+    items = parse_pdf_invoice(b"%PDF-1.4 reordered-nykaa")
+
+    assert len(items) == 1
+    first = items[0]
+    assert first.brand == "Maybelline New York"
+    assert "nagar" not in first.brand.lower()
+    assert "billing state" not in first.product_name.lower()
+    assert "place of supply" not in first.product_name.lower()
+    assert first.net_weight_value == Decimal("0.35")
+    assert first.net_weight_unit == "g"
+    assert first.unit_cost == Decimal("233.23")
+    assert first.mrp is None
+
+
+def test_lifespan_auto_hydrates_vector_index_and_rebuild_is_idempotent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chroma_dir = tmp_path / "chroma"
+    queue_dir = tmp_path / "queue"
+    monkeypatch.setattr(
+        "src.resolution.matcher._build_default_cpu_embedding_function",
+        lambda: DeterministicCharNgramEmbedding(),
+    )
+    app = create_app(
+        catalog_path=DEFAULT_CATALOG_PATH,
+        chroma_dir=chroma_dir,
+        review_queue_dir=queue_dir,
+        auto_hydrate=True,
+    )
+    with TestClient(app) as client:
+        health = client.get("/health")
+        assert health.status_code == 200
+        body = health.json()
+        assert body["catalog_count"] == 19
+        assert body["index_count"] == 19
+
+        rebuilt = client.post("/api/v1/index/rebuild")
+        assert rebuilt.status_code == 200
+        assert rebuilt.json()["catalog_count"] == 19
+        assert rebuilt.json()["index_count"] == 19
+
+
+def test_review_queue_upsert_deduplicate_and_archive(
+    api_client: tuple[TestClient, Path],
+) -> None:
+    client, queue_dir = api_client
+    csv_bytes = (
+        "brand,product_name,variant_or_shade,net_weight_value,net_weight_unit,pack_quantity,unit_cost,mrp,extraction_confidence\n"
+        "Nykaa Cosmetics,So Matte Lipstick,,4.2,g,1,275.00,450.00,0.90\n"
+    ).encode("utf-8")
+
+    # Uploading the exact same invoice twice must upsert rather than duplicate.
+    r1 = client.post("/api/v1/invoices/process", files={"file": ("dup.csv", csv_bytes, "text/csv")})
+    r2 = client.post("/api/v1/invoices/process", files={"file": ("dup.csv", csv_bytes, "text/csv")})
+    assert r1.status_code == 200 and r2.status_code == 200
+
+    queue = client.get("/api/v1/review-queue").json()
+    assert queue["count"] == 1
+    assert queue["items"][0]["occurrence_count"] == 2
+    assert queue["items"][0]["item_key"] is not None
+
+    # Create a legacy timestamped duplicate manually and verify deduplicate collapses it.
+    legacy_path = queue_dir / "20261219T000000Z_nykaa-cosmetics-so-matte_deadbeef.json"
+    legacy_payload = {
+        "created_at": "2026-12-19T00:00:00+00:00",
+        "product": queue["items"][0]["product"],
+        "resolution": queue["items"][0]["resolution"],
+    }
+    import json
+
+    legacy_path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+    assert client.get("/api/v1/review-queue").json()["count"] == 2
+
+    dedup = client.post("/api/v1/review-queue/deduplicate")
+    assert dedup.status_code == 200
+    assert dedup.json()["removed_duplicates"] == 1
+    assert dedup.json()["after_count"] == 1
+    assert client.get("/api/v1/review-queue").json()["items"][0]["occurrence_count"] == 3
+
+    # Archive stale queue files safely into archive/ subdirectory.
+    arch = client.delete("/api/v1/review-queue", params={"mode": "archive"})
+    assert arch.status_code == 200
+    assert arch.json()["mode"] == "archive"
+    assert arch.json()["affected_count"] == 1
+    assert Path(arch.json()["archive_path"]).exists()
+    assert client.get("/api/v1/review-queue").json()["count"] == 0
+
+
+def test_oversized_and_disallowed_mime_uploads_return_structured_errors(
+    api_client: tuple[TestClient, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _ = api_client
+    monkeypatch.setenv("MAX_UPLOAD_BYTES", "16")
+
+    too_large = client.post(
+        "/api/v1/invoices/process",
+        files={"file": ("big.csv", b"a" * 32, "text/csv")},
+    )
+    assert too_large.status_code == 413
+    assert too_large.json()["detail"]["error_code"] == "file_too_large"
+
+    bad_mime = client.post(
+        "/api/v1/invoices/process",
+        files={"file": ("invoice.pdf", b"%PDF", "application/x-msdownload")},
+    )
+    assert bad_mime.status_code == 400
+    assert bad_mime.json()["detail"]["error_code"] == "unsupported_mime_type"
+
+
+def test_chroma_dimension_mismatch_rebuilds_cleanly(tmp_path: Path) -> None:
+    chroma_dir = tmp_path / "chroma_dim"
+    first = HybridSKUMatcher(
+        catalog_path=DEFAULT_CATALOG_PATH,
+        chroma_dir=chroma_dir,
+        embedding_function=DeterministicCharNgramEmbedding(dim=128),
+    )
+    assert first._collection.count() == 19
+
+    # Switching embedding dimension must trigger automatic rebuild instead of crashing.
+    second = HybridSKUMatcher(
+        catalog_path=DEFAULT_CATALOG_PATH,
+        chroma_dir=chroma_dir,
+        embedding_function=DeterministicCharNgramEmbedding(dim=64),
+    )
+    assert second._collection.count() == 19
+    sample = second._collection.get(limit=1, include=["embeddings"])
+    assert len(sample["embeddings"][0]) == 64
+
 

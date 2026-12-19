@@ -20,6 +20,17 @@ from src.ingestion.preprocess import preprocess_image, render_pdf_pages_to_image
 
 SUPPORTED_EXTENSIONS = {".csv", ".txt", ".pdf", ".png", ".jpg", ".jpeg"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
+DEFAULT_MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+
+
+def get_max_upload_bytes() -> int:
+    """Return configured upload size ceiling in bytes."""
+    raw = os.getenv("MAX_UPLOAD_BYTES", str(DEFAULT_MAX_UPLOAD_BYTES)).strip()
+    try:
+        limit = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_UPLOAD_BYTES
+    return limit if limit > 0 else DEFAULT_MAX_UPLOAD_BYTES
 
 _CURRENCY_PREFIX_RE = re.compile(r"^(?:INR|Rs\.?|USD|EUR|GBP|₹|\$|€|£)\s*", re.IGNORECASE)
 _INLINE_PRICE_RE = re.compile(r"(?:INR|Rs\.?|₹|\$|€|£)\s*([\d,]+(?:\.\d+)?)", re.IGNORECASE)
@@ -79,12 +90,28 @@ _NYKAA_PAGE_BREAK_RE = re.compile(
     r"^(?:registered\s+address|page\s+\d+\s*/\s*\d+|retail\s*/\s*tax\s+invoice|invoice\s*#|sold\s+by)",
     re.IGNORECASE,
 )
-_NYKAA_TABLE_START_RE = re.compile(r"^product\s+description\b", re.IGNORECASE)
+_NYKAA_TABLE_START_RE = re.compile(r"product\s+description\b", re.IGNORECASE)
 _NYKAA_HEADER_FRAGMENT_RE = re.compile(
     r"^(?:sale(?:\s*price)?|price|qty(?:\s+disc.*)?|disc|cgst|sgst(?:/ugst)?|igst|net(?:\s*amt)?|amt|rate\s+amt.*)$",
     re.IGNORECASE,
 )
-_NYKAA_HEADER_END_RE = re.compile(r"^(?:rate\s+amt|net\s*amt|amt)\b", re.IGNORECASE)
+_NYKAA_HEADER_END_RE = re.compile(r"(?:rate\s+amt(?:\s+rate\s+amt)*|\bnet\s*amt\b|\bamt$)", re.IGNORECASE)
+_NYKAA_INLINE_METADATA_RE = re.compile(
+    r"(?:billing\s*state\s*#?|place\s+of\s*supply|buyer\s+uid|delivery\s*#|order\s*#|invoice\s*#|sold\s+by|"
+    r"gstin\s*#|cin\s*-|fssai|item\(s\)\s+in|the\s+box\s*:|india\s*-\s*\d{6}|:\s*punjab|:\s*delhi|"
+    r"registered\s+address|support@nykaa\.com|mumbai\s+jurisdiction)",
+    re.IGNORECASE,
+)
+_NYKAA_METADATA_LINE_RE = re.compile(
+    r"^(?:billing(?:\s*state)?|state\s*#|place\s+of(?:\s*supply)?|supply|buyer\s+uid|gstin|"
+    r"delivery\s*#|order\s*#|invoice\s*#|sold\s+by|item\(s\)\s+in|the\s+box|:\s*punjab|:\s*delhi|"
+    r"india\s*-\s*\d{6}|new\s+delhi|patiala|mumbai|punjab|delhi|nh-1|village)\b",
+    re.IGNORECASE,
+)
+_NYKAA_BLEED_PREFIX_RE = re.compile(
+    r"^(?:.*?(?:place\s+of\s+supply|billing\s+state\s*#?|rate\s+amt|the\s+box\s*:|:\s*delhi|:\s*punjab))\s+",
+    re.IGNORECASE,
+)
 _NYKAA_FEE_RE = re.compile(
     r"^(?:cod\s+charge|shipping\s*&\s*platform|platform\s+fees|fees|giftwrap\s+charge|gift\s*wrap)\b",
     re.IGNORECASE,
@@ -272,11 +299,15 @@ def _parse_nykaa_multiline_invoice(
         seen_sku = False
         seen_hsn = False
 
-    has_explicit_table_header = bool(
-        re.search(r"^\s*product\s+description\b", content, re.IGNORECASE | re.MULTILINE)
-    )
-    if not has_explicit_table_header:
+    has_explicit_table_header = bool(_NYKAA_TABLE_START_RE.search(content))
+    has_invoice_metadata = bool(_NYKAA_INLINE_METADATA_RE.search(content))
+    if not has_explicit_table_header and not has_invoice_metadata:
         in_table_body = True
+
+    def _sanitize_nykaa_description(raw_desc: str) -> str:
+        desc = " ".join(raw_desc.split()).strip()
+        desc = _NYKAA_BLEED_PREFIX_RE.sub("", desc).strip(" :-|/,")
+        return desc
 
     for raw_line in content.splitlines():
         cleaned_line = " ".join(raw_line.replace("|", " ").split()).strip()
@@ -289,25 +320,50 @@ def _parse_nykaa_multiline_invoice(
             _reset_block()
             continue
 
-        if _NYKAA_TABLE_START_RE.match(cleaned_line):
+        table_start_match = _NYKAA_TABLE_START_RE.search(cleaned_line)
+        if table_start_match:
             in_table_body = False
             saw_header_start = True
             _reset_block()
+            trailing = cleaned_line[table_start_match.end() :].strip()
+            end_match = _NYKAA_HEADER_END_RE.search(trailing)
+            if end_match:
+                after_header = trailing[end_match.end() :].strip()
+                in_table_body = True
+                saw_header_start = False
+                if after_header and not _NYKAA_HEADER_FRAGMENT_RE.match(after_header):
+                    desc_buffer.append(after_header)
             continue
 
         if saw_header_start:
-            if _NYKAA_HEADER_END_RE.match(cleaned_line):
+            end_match = _NYKAA_HEADER_END_RE.search(cleaned_line)
+            if end_match:
                 in_table_body = True
                 saw_header_start = False
                 _reset_block()
+                after_header = cleaned_line[end_match.end() :].strip()
+                if (
+                    after_header
+                    and not _NYKAA_HEADER_FRAGMENT_RE.match(after_header)
+                    and not _NYKAA_METADATA_LINE_RE.match(after_header)
+                    and not _NYKAA_INLINE_METADATA_RE.search(after_header)
+                ):
+                    desc_buffer.append(after_header)
                 continue
-            if _NYKAA_HEADER_FRAGMENT_RE.match(cleaned_line):
+            if _NYKAA_HEADER_FRAGMENT_RE.match(cleaned_line) or _NYKAA_METADATA_LINE_RE.match(cleaned_line):
                 continue
 
         if not in_table_body:
             continue
 
-        if _NYKAA_HEADER_FRAGMENT_RE.match(cleaned_line):
+        if (
+            _NYKAA_HEADER_FRAGMENT_RE.match(cleaned_line)
+            or _NYKAA_METADATA_LINE_RE.match(cleaned_line)
+            or _NYKAA_INLINE_METADATA_RE.search(cleaned_line)
+        ):
+            # Drop stray column-reordered address/GSTIN lines without corrupting an active SKU.
+            if not desc_buffer or not seen_sku:
+                continue
             continue
 
         if _NYKAA_SUMMARY_STOP_RE.match(cleaned_line):
@@ -349,7 +405,10 @@ def _parse_nykaa_multiline_invoice(
                 else:
                     unit_cost = sale_price.quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
 
-                description = " ".join(desc_buffer).strip()
+                description = _sanitize_nykaa_description(" ".join(desc_buffer))
+                if not description:
+                    _reset_block()
+                    continue
                 weight_value, weight_unit, pack_qty = _parse_size_and_pack("", description)
                 brand, product_name = _split_brand_and_name(description)
                 variant = _extract_variant_hint(description)
@@ -651,7 +710,7 @@ def parse_pdf_invoice(data: bytes) -> list[NormalizedProduct]:
 
     try:
         reader = PdfReader(io.BytesIO(data))
-    except PdfReadError as exc:
+    except (PdfReadError, ValueError, OSError) as exc:
         raise InvoiceParseError(
             "corrupt_pdf",
             f"PDF file could not be read: {exc}",
@@ -674,15 +733,22 @@ def parse_pdf_invoice(data: bytes) -> list[NormalizedProduct]:
                 status_code=400,
             )
 
-    extracted_pages = [page.extract_text() or "" for page in reader.pages]
+    try:
+        extracted_pages = [page.extract_text() or "" for page in reader.pages]
+    except (PdfReadError, ValueError, OSError) as exc:
+        raise InvoiceParseError(
+            "corrupt_pdf",
+            f"PDF text extraction failed: {exc}",
+            status_code=422,
+        ) from exc
     combined_text = "\n".join(extracted_pages).strip()
 
     if not combined_text:
         ocr_enabled = os.getenv("ENABLE_PDF_OCR", "false").strip().lower() == "true"
         if not ocr_enabled:
             raise InvoiceParseError(
-                "scanned_pdf",
-                "PDF contained no extractable text (scanned/image PDF). Enable OCR or upload CSV/TXT.",
+                "ocr_disabled",
+                "PDF contained no extractable text (scanned/image PDF). ENABLE_PDF_OCR is false; enable OCR or upload CSV/TXT.",
                 status_code=400,
             )
         page_images = render_pdf_pages_to_images(data)
@@ -745,6 +811,13 @@ def parse_invoice_upload(filename: str, data: bytes) -> list[NormalizedProduct]:
         )
     if not data or not data.strip():
         raise InvoiceParseError("empty_file", "Uploaded invoice file is empty.", status_code=400)
+    max_bytes = get_max_upload_bytes()
+    if len(data) > max_bytes:
+        raise InvoiceParseError(
+            "file_too_large",
+            f"Uploaded file exceeds maximum allowed size of {max_bytes} bytes.",
+            status_code=413,
+        )
 
     if ext == ".pdf":
         return parse_pdf_invoice(data)
@@ -758,9 +831,11 @@ def parse_invoice_upload(filename: str, data: bytes) -> list[NormalizedProduct]:
 
 
 __all__ = [
+    "DEFAULT_MAX_UPLOAD_BYTES",
     "IMAGE_EXTENSIONS",
     "InvoiceParseError",
     "SUPPORTED_EXTENSIONS",
+    "get_max_upload_bytes",
     "parse_csv_invoice",
     "parse_image_invoice",
     "parse_invoice_upload",
