@@ -1,0 +1,20 @@
+sku_id,brand,product_name,variant_or_shade,category,net_weight_value,net_weight_unit,pack_quantity,mrp,baseline_cost,currency
+SKU-MAYB-FM-128-30,Maybelline,Fit Me Matte+Poreless Liquid Foundation,128 Warm Nude,Face Makeup,30,ml,1,649.00,415.00,INR
+SKU-MAYB-FM-220-30,Maybelline,Fit Me Matte+Poreless Liquid Foundation,220 Natural Beige,Face Makeup,30,ml,1,649.00,415.00,INR
+SKU-MAYB-FM-310-30,Maybelline,Fit Me Matte+Poreless Liquid Foundation,310 Sun Beige,Face Makeup,30,ml,1,649.00,415.00,INR
+SKU-MAYB-FM-128-18,Maybelline,Fit Me Matte+Poreless Liquid Foundation Tube,128 Warm Nude,Face Makeup,18,ml,1,329.00,210.00,INR
+SKU-LAK-95-MR21,Lakme,9to5 Primer + Matte Lip Color,MR21 Rosy Sunday,Lipstick,3.6,g,1,550.00,340.00,INR
+SKU-LAK-95-MP25,Lakme,9to5 Primer + Matte Lip Color,MP25 Blush Book,Lipstick,3.6,g,1,550.00,340.00,INR
+SKU-NYK-SM-11M,Nykaa Cosmetics,So Matte Lipstick,11M Taupe Thrill,Lipstick,4.2,g,1,450.00,275.00,INR
+SKU-NYK-SM-18M,Nykaa Cosmetics,So Matte Lipstick,18M Naughty Nude,Lipstick,4.2,g,1,450.00,275.00,INR
+SKU-MIN-NIA10-30,Minimalist,10% Niacinamide Face Serum,,Skincare,30,ml,1,599.00,385.00,INR
+SKU-MIN-NIA10-30-P2,Minimalist,10% Niacinamide Face Serum Twin Pack,,Skincare,30,ml,2,1198.00,740.00,INR
+SKU-DNK-VITC-60,Dot & Key,Vitamin C + E Super Bright Moisturizer,,Skincare,60,g,1,595.00,375.00,INR
+SKU-CET-GSC-250,Cetaphil,Gentle Skin Cleanser,,Skincare,250,ml,1,429.00,295.00,INR
+SKU-CET-GSC-500,Cetaphil,Gentle Skin Cleanser,,Skincare,500,ml,1,789.00,545.00,INR
+SKU-LOR-HYA-30,L'Oreal Paris,Revitalift 1.5% Hyaluronic Acid Serum,,Skincare,30,ml,1,999.00,640.00,INR
+SKU-PLM-GTFW-100,Plum,Green Tea Pore Cleansing Face Wash,,Skincare,100,ml,1,345.00,215.00,INR
+SKU-PLM-GTFW-100-P2,Plum,Green Tea Pore Cleansing Face Wash Combo,,Skincare,100,ml,2,690.00,410.00,INR
+SKU-MAC-MAT-646,MAC,Matte Lipstick,646 Marrakesh,Luxury Lipstick,3,g,1,2300.00,1680.00,INR
+SKU-GAR-MIC-400,Garnier,Skin Naturals Micellar Cleansing Water,Pink Cap,Skincare,400,ml,1,425.00,270.00,INR
+SKU-NEU-HB-50,Neutrogena,Hydro Boost Water Gel,,Skincare,50,g,1,1150.00,760.00,INR

@@ -1,0 +1,19 @@
+SUPPLIER INVOICE
+Vendor: GLOWLINE BEAUTY DISTRIBUTORS PVT LTD
+GSTIN: 27AABCG4819K1Z5
+Invoice No: GLB/2026-27/0841
+Invoice Date: 14-12-2026
+Currency: INR
+------------------------------------------------------------------------------------------------------
+Ln | Item Code | Product Description                         | Size/Pack    | Qty | Rate       | MRP       | Line Total
+------------------------------------------------------------------------------------------------------
+1  | MB-128    | MAYB FIT ME FDN 128 WRM NDE                 | 30ML         | 12  | Rs. 412.50 | Rs. 649   | 4950.00
+2  | LK-MR21   | LAK 9TO5 PRM+MAT LIPSTICK MR21 ROSY SUN     | 3.6gm        | 10  | ₹338.00    | ₹550      | 3380.00
+3  | MN-N10-2  | MINIMALIST NIACINAMIDE 10% SERUM PK OF 2    | 30 ml x 2    | 6   | 735.00     | 1198.00   | 4410.00
+4  | DK-VC60   | DOT & KEY VIT C+E SUPER BRIGHT MOIST        | 60 g         | 8   | Rs.372.00  | Rs.595.00 | 2976.00
+5  | NYK-LIP   | NYK SO MATTE LIPSTICK (ASSORTED / NO SHADE) | 4.2gms       | 5   | 270.00     | 450.00    | 1350.00
+6  | CT-250    | CETAPHIL GENTLE SKIN CLNSR                  | 250 ml       | 15  | 292.00     | 429.00    | 4380.00
+------------------------------------------------------------------------------------------------------
+Notes:
+- Trade discount 2% already adjusted in Rate column.
+- GST 18% extra on taxable subtotal.

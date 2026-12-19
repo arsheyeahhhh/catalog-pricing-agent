@@ -1,0 +1,12 @@
+AURORA COSMETICS & PERSONAL CARE WHOLESALE
+TAX INVOICE #ACP-99210   DATE: 2026-12-16   TERMS: NET 30
+
+LINE  VENDOR_REF   DESCRIPTION                                 PACK/WT        QTY   UNIT_COST    DISCOUNT%  MRP        TOTAL
+01    LOR-HYA30    L'OR PAR REVITALIFT 1.5% HYALURON SERUM     30ml           10    INR 645.00   0          999.00     6450.00
+02    PLM-GT-P2    PLUM GRN TEA PORE CLNS FW BUNDLE PACK X2    100 ml (Pack2) 8     405.00       5.0        690.00     3078.00
+03    NEU-HB50     NEUTROGENA HYDRO BOOST WATER GEL            50 gm          6     755.00       0          --         4530.00
+04    MAC-646      M.A.C MATTE LIPSTICK 646 MARRAKESH          3 gm           4     1675.00      0          2300.00    6700.00
+05    GAR-MIC4     GARNIER MICELLAR WATER PINK CAP             400ML          12    268.00       2.5        425.00     3135.60
+06    MB-FM18      MAYBELLINE FIT ME TUBE 128 WARM NUDE        18 ml          20    208.00       0          329.00     4160.00
+
+E.&O.E. | Verify pack quantities (PK/BUNDLE) before GRN posting.
