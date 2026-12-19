@@ -23,3 +23,5 @@ Desktop.ini
 *.tmp
 *.bak
 .DS_Store
+
+.env
