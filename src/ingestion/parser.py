@@ -1193,7 +1193,92 @@ def _parse_text_to_document(
     )
 
 
-def parse_document_upload(filename: str, data: bytes) -> ParsedDocument:
+def _maybe_run_llm_fallback(
+    *,
+    filename: str,
+    file_format: str,
+    source_text: str,
+    page_count: int | None = None,
+    llm_client: Any | None = None,
+) -> ParsedDocument | None:
+    """Invoke opt-in Gemini extraction fallback only when ENABLE_LLM_FALLBACK=true."""
+    from src.llm.extractor import (
+        LLMExtractionError,
+        extract_invoice_with_llm,
+        is_llm_fallback_enabled,
+        llm_extraction_to_parsed_document,
+    )
+
+    if not is_llm_fallback_enabled():
+        return None
+    if not (source_text or "").strip():
+        return None
+
+    try:
+        extracted, verification = extract_invoice_with_llm(source_text, client=llm_client)
+    except LLMExtractionError as exc:
+        raise InvoiceParseError(exc.error_code, str(exc), status_code=422) from exc
+
+    return llm_extraction_to_parsed_document(
+        filename=filename,
+        file_format=file_format,
+        extracted=extracted,
+        verification=verification,
+        page_count=page_count,
+    )
+
+
+def _parse_text_with_llm_fallback(
+    *,
+    filename: str,
+    file_format: str,
+    content: str,
+    source_modality: SourceModality,
+    ocr_confidence: float | None = None,
+    page_count: int | None = None,
+    llm_client: Any | None = None,
+) -> ParsedDocument:
+    try:
+        doc = _parse_text_to_document(
+            filename=filename,
+            file_format=file_format,
+            content=content,
+            source_modality=source_modality,
+            ocr_confidence=ocr_confidence,
+            page_count=page_count,
+        )
+    except InvoiceParseError as exc:
+        if exc.error_code == "unparseable_invoice":
+            llm_doc = _maybe_run_llm_fallback(
+                filename=filename,
+                file_format=file_format,
+                source_text=content,
+                page_count=page_count,
+                llm_client=llm_client,
+            )
+            if llm_doc is not None:
+                return llm_doc
+        raise
+
+    if not doc.products:
+        llm_doc = _maybe_run_llm_fallback(
+            filename=filename,
+            file_format=file_format,
+            source_text=content,
+            page_count=page_count,
+            llm_client=llm_client,
+        )
+        if llm_doc is not None:
+            return llm_doc
+    return doc
+
+
+def parse_document_upload(
+    filename: str,
+    data: bytes,
+    *,
+    llm_client: Any | None = None,
+) -> ParsedDocument:
     """Universal upload entrypoint returning a ParsedDocument for any supported format."""
     ext = Path(filename or "").suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
@@ -1273,21 +1358,23 @@ def parse_document_upload(filename: str, data: bytes) -> ParsedDocument:
                     "PDF contained no extractable text (scanned/image PDF). Enable OCR or upload CSV/TXT.",
                     status_code=400,
                 )
-            return _parse_text_to_document(
+            return _parse_text_with_llm_fallback(
                 filename=filename,
                 file_format="pdf",
                 content=ocr_result.text,
                 source_modality=ocr_result.detected_modality,
                 ocr_confidence=ocr_result.confidence,
                 page_count=page_count,
+                llm_client=llm_client,
             )
 
-        return _parse_text_to_document(
+        return _parse_text_with_llm_fallback(
             filename=filename,
             file_format="pdf",
             content=combined_text,
             source_modality="native_text",
             page_count=page_count,
+            llm_client=llm_client,
         )
 
     if ext in IMAGE_EXTENSIONS:
@@ -1311,21 +1398,23 @@ def parse_document_upload(filename: str, data: bytes) -> ParsedDocument:
                 "OCR extracted no text from the uploaded image.",
                 status_code=422,
             )
-        return _parse_text_to_document(
+        return _parse_text_with_llm_fallback(
             filename=filename,
             file_format=ext.lstrip("."),
             content=ocr_result.text,
             source_modality=ocr_result.detected_modality,
             ocr_confidence=ocr_result.confidence,
             page_count=1,
+            llm_client=llm_client,
         )
 
-    return _parse_text_to_document(
+    return _parse_text_with_llm_fallback(
         filename=filename,
         file_format="txt",
         content=data.decode("utf-8", errors="replace"),
         source_modality="native_text",
         page_count=1,
+        llm_client=llm_client,
     )
 
 

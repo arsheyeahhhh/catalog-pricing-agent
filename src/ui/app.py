@@ -227,6 +227,20 @@ def main() -> None:
             if batch_id:
                 st.caption(f"Batch ID: `{batch_id}` | File: `{result.get('filename')}`")
 
+            if result.get("parser_stage") == "llm_fallback":
+                llm_status = result.get("llm_verification_status") or "LLM_UNVERIFIED"
+                llm_diff = result.get("llm_reconciliation_diff")
+                diff_text = f"`{llm_diff}`" if llm_diff is not None else "`N/A`"
+                if llm_status == "LLM_VERIFIED":
+                    st.info(
+                        f"**Extracted by LLM: verified** — reconciliation diff: {diff_text}"
+                    )
+                else:
+                    st.warning(
+                        f"**Extracted by LLM: unverified** — reconciliation diff: {diff_text} "
+                        "(all rows routed to review queue)"
+                    )
+
             meta1, meta2, meta3, meta4 = st.columns(4)
             meta1.metric("Document Type", doc_type)
             meta2.metric("Currency", currency)

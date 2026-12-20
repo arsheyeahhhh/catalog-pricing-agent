@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -68,10 +69,12 @@ class DeterministicCharNgramEmbedding(EmbeddingFunction[Documents]):
 
 
 @pytest.fixture(scope="module")
-def matcher() -> HybridSKUMatcher:
-    """Create an offline HybridSKUMatcher backed by ephemeral ChromaDB."""
+def matcher(tmp_path_factory: pytest.TempPathFactory) -> HybridSKUMatcher:
+    """Create an offline HybridSKUMatcher backed by a temp catalog copy and ephemeral ChromaDB."""
+    cat_copy = tmp_path_factory.mktemp("catalog") / "master_catalog.csv"
+    shutil.copy2(DEFAULT_CATALOG_PATH, cat_copy)
     return HybridSKUMatcher(
-        catalog_path=DEFAULT_CATALOG_PATH,
+        catalog_path=cat_copy,
         use_ephemeral_chroma=True,
         embedding_function=DeterministicCharNgramEmbedding(),
     )

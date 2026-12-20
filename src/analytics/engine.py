@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal
@@ -76,7 +77,7 @@ class NumericColumnStat(BaseModel):
     column: str
     unit: Literal["currency", "ratio", "pct", "count"] = "currency"
     count: int
-    sum: Decimal
+    sum: Decimal | None = None
     min: Decimal
     median: Decimal
     mean: Decimal
@@ -116,6 +117,75 @@ def _as_dict(obj: Any) -> dict[str, Any]:
     return {}
 
 
+_ID_NON_ALPHA_RE = re.compile(r"[^a-z0-9]+")
+_ID_EXACT_HEADERS = {
+    "s_no",
+    "sl_no",
+    "sr_no",
+    "sno",
+    "row",
+    "row_no",
+    "row_num",
+    "index",
+    "seq",
+    "line_no",
+    "item_no",
+    "item_num",
+    "item_number",
+    "order_id",
+    "order_no",
+    "order_num",
+    "order_number",
+    "invoice_no",
+    "invoice_id",
+    "po_no",
+    "po_number",
+    "warehouse_code",
+    "cwh",
+    "nd_code",
+    "sku_id",
+    "sku_code",
+    "hsn_code",
+}
+_ID_TOKENS = {
+    "sku",
+    "hsn",
+    "sac",
+    "ean",
+    "upc",
+    "gtin",
+    "isbn",
+    "barcode",
+    "code",
+    "gstin",
+    "awb",
+    "tracking",
+    "pin",
+    "pincode",
+    "zip",
+    "zipcode",
+    "phone",
+    "mobile",
+    "serial",
+}
+
+
+def _is_identifier_column(column: str) -> bool:
+    """Return True for SKU/HSN/Item#/order/barcode/code columns excluded from numeric stats."""
+    raw = column.rsplit(".", 1)[-1].strip() if "." in column and not column.strip().lower().startswith(("s.no", "sl.no", "sr.no")) else column.strip()
+    if not raw or raw in {"#", "№", "No.", "no."}:
+        return True
+    if "#" in raw and any(tok in raw.lower() for tok in ("item", "order", "inv", "bill", "po", "ref", "sr", "sl", "s.no", "sno")):
+        return True
+    norm = _ID_NON_ALPHA_RE.sub("_", raw.lower()).strip("_")
+    if not norm or norm in _ID_EXACT_HEADERS:
+        return True
+    tokens = set(norm.split("_"))
+    if tokens & _ID_TOKENS:
+        return True
+    return norm.endswith(("_id", "_no", "_num", "_number", "_code")) and not norm.startswith("line_")
+
+
 def _infer_numeric_unit(column: str, values: Sequence[Decimal]) -> Literal["currency", "ratio", "pct", "count"]:
     col_l = column.lower()
     if any(tok in col_l for tok in ("margin", "discount_pct", "tax_rate", "rate_pct", "percent", "pct", "%", "ratio", "share")):
@@ -130,7 +200,7 @@ def _infer_numeric_unit(column: str, values: Sequence[Decimal]) -> Literal["curr
 
 
 def compute_decimal_stats(column: str, values: Sequence[Decimal]) -> NumericColumnStat:
-    """Compute exact Decimal count, sum, min, median, mean, and max with explicit unit tagging."""
+    """Compute exact Decimal count, min, median, mean, max (and sum for additive units only)."""
     ordered = sorted(values)
     count = len(ordered)
     total = sum(ordered, Decimal("0"))
@@ -143,11 +213,12 @@ def compute_decimal_stats(column: str, values: Sequence[Decimal]) -> NumericColu
 
     unit = _infer_numeric_unit(column, ordered)
     quant = _round_four if unit == "ratio" else _round_money
+    sum_value: Decimal | None = None if unit in {"ratio", "pct"} else quant(total)
     return NumericColumnStat(
         column=column,
         unit=unit,
         count=count,
-        sum=quant(total),
+        sum=sum_value,
         min=quant(ordered[0]),
         median=quant(median),
         mean=quant(mean),
@@ -287,7 +358,7 @@ def build_document_analytics(
     numeric_stats: list[NumericColumnStat] = []
     if doc.numeric_columns:
         for col_name, vals in doc.numeric_columns.items():
-            if vals:
+            if vals and not _is_identifier_column(col_name):
                 numeric_stats.append(compute_decimal_stats(col_name, vals))
     elif doc.products:
         numeric_stats.append(

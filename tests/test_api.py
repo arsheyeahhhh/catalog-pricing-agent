@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import shutil
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,35 +15,46 @@ from pypdf.errors import PdfReadError
 from src.api.main import create_app
 from src.ingestion.parser import parse_pdf_invoice, parse_txt_invoice
 from src.pricing.calculator import calculate_pricing
-from src.resolution.matcher import CatalogRecord, DEFAULT_CATALOG_PATH, HybridSKUMatcher
+from src.resolution.matcher import (
+    CatalogRecord,
+    DEFAULT_CATALOG_PATH,
+    HybridSKUMatcher,
+    load_master_catalog,
+)
 from tests.test_resolution import DeterministicCharNgramEmbedding
 
 
 @pytest.fixture()
 def api_client(tmp_path: Path) -> tuple[TestClient, Path]:
-    """Create a FastAPI TestClient backed by ephemeral ChromaDB and temp review queue."""
+    """Create a FastAPI TestClient backed by a temp catalog copy, ephemeral ChromaDB, and temp review queue."""
+    cat_copy = tmp_path / "master_catalog.csv"
+    shutil.copy2(DEFAULT_CATALOG_PATH, cat_copy)
+    queue_dir = tmp_path / "review_queue"
+    queue_dir.mkdir(parents=True, exist_ok=True)
     matcher = HybridSKUMatcher(
-        catalog_path=DEFAULT_CATALOG_PATH,
+        catalog_path=cat_copy,
         use_ephemeral_chroma=True,
         embedding_function=DeterministicCharNgramEmbedding(),
     )
     app = create_app(
         matcher=matcher,
-        catalog_path=DEFAULT_CATALOG_PATH,
-        review_queue_dir=tmp_path,
+        catalog_path=cat_copy,
+        chroma_dir=tmp_path / "chroma_db",
+        review_queue_dir=queue_dir,
     )
-    return TestClient(app), tmp_path
+    return TestClient(app), queue_dir
 
 
 def test_health_endpoint_reports_counts(api_client: tuple[TestClient, Path]) -> None:
     client, _ = api_client
+    expected_count = len(load_master_catalog(client.app.state.catalog_path))
     response = client.get("/health")
 
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ok"
-    assert body["catalog_count"] == 19
-    assert body["index_count"] == 19
+    assert body["catalog_count"] == expected_count
+    assert body["index_count"] == expected_count
     assert body["review_queue_count"] == 0
 
 
@@ -541,6 +553,9 @@ def test_lifespan_auto_hydrates_vector_index_and_rebuild_is_idempotent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    cat_copy = tmp_path / "master_catalog.csv"
+    shutil.copy2(DEFAULT_CATALOG_PATH, cat_copy)
+    expected_count = len(load_master_catalog(cat_copy))
     chroma_dir = tmp_path / "chroma"
     queue_dir = tmp_path / "queue"
     monkeypatch.setattr(
@@ -548,7 +563,7 @@ def test_lifespan_auto_hydrates_vector_index_and_rebuild_is_idempotent(
         lambda: DeterministicCharNgramEmbedding(),
     )
     app = create_app(
-        catalog_path=DEFAULT_CATALOG_PATH,
+        catalog_path=cat_copy,
         chroma_dir=chroma_dir,
         review_queue_dir=queue_dir,
         auto_hydrate=True,
@@ -557,13 +572,13 @@ def test_lifespan_auto_hydrates_vector_index_and_rebuild_is_idempotent(
         health = client.get("/health")
         assert health.status_code == 200
         body = health.json()
-        assert body["catalog_count"] == 19
-        assert body["index_count"] == 19
+        assert body["catalog_count"] == expected_count
+        assert body["index_count"] == expected_count
 
         rebuilt = client.post("/api/v1/index/rebuild")
         assert rebuilt.status_code == 200
-        assert rebuilt.json()["catalog_count"] == 19
-        assert rebuilt.json()["index_count"] == 19
+        assert rebuilt.json()["catalog_count"] == expected_count
+        assert rebuilt.json()["index_count"] == expected_count
 
 
 def test_review_queue_upsert_deduplicate_and_archive(
@@ -635,21 +650,24 @@ def test_oversized_and_disallowed_mime_uploads_return_structured_errors(
 
 
 def test_chroma_dimension_mismatch_rebuilds_cleanly(tmp_path: Path) -> None:
+    cat_copy = tmp_path / "master_catalog.csv"
+    shutil.copy2(DEFAULT_CATALOG_PATH, cat_copy)
+    expected_count = len(load_master_catalog(cat_copy))
     chroma_dir = tmp_path / "chroma_dim"
     first = HybridSKUMatcher(
-        catalog_path=DEFAULT_CATALOG_PATH,
+        catalog_path=cat_copy,
         chroma_dir=chroma_dir,
         embedding_function=DeterministicCharNgramEmbedding(dim=128),
     )
-    assert first._collection.count() == 19
+    assert first._collection.count() == expected_count
 
     # Switching embedding dimension must trigger automatic rebuild instead of crashing.
     second = HybridSKUMatcher(
-        catalog_path=DEFAULT_CATALOG_PATH,
+        catalog_path=cat_copy,
         chroma_dir=chroma_dir,
         embedding_function=DeterministicCharNgramEmbedding(dim=64),
     )
-    assert second._collection.count() == 19
+    assert second._collection.count() == expected_count
     sample = second._collection.get(limit=1, include=["embeddings"])
     assert len(sample["embeddings"][0]) == 64
 

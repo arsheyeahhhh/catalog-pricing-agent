@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import shutil
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -339,15 +340,18 @@ def test_queued_items_backfill_cost_mrp_missing_and_brand_summary() -> None:
 
 
 def test_export_endpoints_return_valid_csv_and_xlsx(tmp_path: Path) -> None:
+    cat_copy = tmp_path / "master_catalog.csv"
+    shutil.copy2(DEFAULT_CATALOG_PATH, cat_copy)
     matcher = HybridSKUMatcher(
-        catalog_path=DEFAULT_CATALOG_PATH,
+        catalog_path=cat_copy,
         use_ephemeral_chroma=True,
         embedding_function=DeterministicCharNgramEmbedding(),
     )
     app = create_app(
         matcher=matcher,
-        catalog_path=DEFAULT_CATALOG_PATH,
-        review_queue_dir=tmp_path,
+        catalog_path=cat_copy,
+        chroma_dir=tmp_path / "chroma_db",
+        review_queue_dir=tmp_path / "review_queue",
     )
     client = TestClient(app)
 

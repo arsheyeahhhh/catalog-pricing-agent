@@ -50,6 +50,7 @@ from src.resolution.matcher import (
     clear_or_archive_review_queue,
     deduplicate_review_queue,
     load_master_catalog,
+    route_to_review_queue,
 )
 from src.resolution.review_store import (
     ReviewStatus,
@@ -243,6 +244,9 @@ class InvoiceProcessResponse(BaseModel):
     filename: str
     batch_id: str | None = None
     document_type: str = "catalog_invoice"
+    parser_stage: str = "known_vendor"
+    llm_verification_status: str | None = None
+    llm_reconciliation_diff: Decimal | None = None
     parse_status: str = "OK"
     warnings: list[str] = Field(default_factory=list)
     currency: str = "INR"
@@ -488,6 +492,11 @@ def create_app(
         anomaly_flagged_count = 0
         review_queued_count = 0
 
+        force_llm_unverified = (
+            parsed_doc.parser_stage == "llm_fallback"
+            and parsed_doc.llm_verification_status == "LLM_UNVERIFIED"
+        )
+
         for raw_product in products:
             product = (
                 raw_product
@@ -495,16 +504,43 @@ def create_app(
                 else raw_product.model_copy(update={"catalog_applicability": pre_applicability})
             )
             assert active_matcher is not None
-            state = run_pricing_workflow(
-                product,
-                matcher=active_matcher,
-                review_queue_dir=queue_dir,
-                batch_id=batch_id,
-            )
-            resolution = state["resolution"]
-            pricing = state["pricing"]
-            final_status = state["final_status"]
-            review_path_str = state["review_queue_path"]
+            if force_llm_unverified:
+                unverified_reasons = ["llm_unverified"]
+                if parsed_doc.llm_reconciliation_diff is not None:
+                    unverified_reasons.append(
+                        f"reconciliation_diff:{format(parsed_doc.llm_reconciliation_diff, 'f')}"
+                    )
+                extra_reason = product.source_identifiers.get("llm_verification_reason")
+                if extra_reason and extra_reason not in unverified_reasons:
+                    unverified_reasons.append(extra_reason)
+                resolution = ResolutionResult(
+                    decision="NEEDS_REVIEW",
+                    confidence=0.0,
+                    best_match=None,
+                    candidates=[],
+                    review_reasons=unverified_reasons,
+                )
+                pricing = None
+                final_status: WorkflowStatus = "REVIEW_QUEUED"
+                queued_path_obj = route_to_review_queue(
+                    resolution,
+                    product,
+                    queue_dir=queue_dir,
+                    batch_id=batch_id,
+                    catalog_status="LLM_UNVERIFIED",
+                )
+                review_path_str = str(queued_path_obj) if queued_path_obj is not None else None
+            else:
+                state = run_pricing_workflow(
+                    product,
+                    matcher=active_matcher,
+                    review_queue_dir=queue_dir,
+                    batch_id=batch_id,
+                )
+                resolution = state["resolution"]
+                pricing = state["pricing"]
+                final_status = state["final_status"]
+                review_path_str = state["review_queue_path"]
 
             if resolution is None or final_status is None:
                 raise HTTPException(status_code=500, detail="Workflow returned incomplete state.")
@@ -564,6 +600,9 @@ def create_app(
             filename=filename,
             batch_id=batch_id,
             document_type=parsed_doc.document_type,
+            parser_stage=parsed_doc.parser_stage,
+            llm_verification_status=parsed_doc.llm_verification_status,
+            llm_reconciliation_diff=parsed_doc.llm_reconciliation_diff,
             parse_status=parsed_doc.parse_status,
             warnings=parsed_doc.warnings,
             currency=parsed_doc.currency,

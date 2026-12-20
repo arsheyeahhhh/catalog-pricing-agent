@@ -277,10 +277,41 @@ def _is_serial_index_header(header: Any) -> bool:
     return not norm or norm in _SERIAL_INDEX_HEADERS or bool(_SERIAL_INDEX_RE.match(norm))
 
 
+_IDENTIFIER_TOKEN_SET = {
+    "sku",
+    "hsn",
+    "sac",
+    "ean",
+    "upc",
+    "gtin",
+    "isbn",
+    "barcode",
+    "code",
+    "gstin",
+    "awb",
+    "tracking",
+    "pin",
+    "pincode",
+    "zip",
+    "zipcode",
+    "phone",
+    "mobile",
+    "serial",
+}
+
+
 def _is_reference_id_header(header: Any) -> bool:
-    """Return True for order/invoice/tracking/warehouse reference ID columns."""
-    norm = _normalize_header(header)
+    """Return True for order/invoice/tracking/warehouse/barcode/SKU/HSN identifier columns."""
+    raw = str(header or "").strip()
+    if "#" in raw and any(tok in raw.lower() for tok in ("item", "order", "inv", "bill", "po", "ref", "sr", "sl", "s.no", "sno")):
+        return True
+    norm = _normalize_header(raw)
     if norm in _REFERENCE_ID_HEADERS:
+        return True
+    tokens = set(norm.split("_")) if norm else set()
+    if tokens & _IDENTIFIER_TOKEN_SET:
+        return True
+    if norm.endswith(("_id", "_no", "_num", "_number", "_code")) and not norm.startswith("line_"):
         return True
     return bool(
         re.match(
@@ -461,15 +492,6 @@ def _parse_rows_to_products(
         if sheet_name:
             row_map["_sheet"] = sheet_name
 
-        # Collect numeric stats across ALL columns for general spreadsheet profiling.
-        for col_name in headers:
-            if not col_name:
-                continue
-            val = row_map.get(col_name)
-            dec = parse_decimal_cell(val)
-            if dec is not None:
-                numeric_columns.setdefault(col_name, []).append(dec)
-
         # Normalize date column if present.
         row_date: str | None = None
         if "date" in roles:
@@ -612,6 +634,14 @@ def _parse_rows_to_products(
             source_identifiers=source_identifiers,
         )
         products.append(product)
+        for col_name in headers:
+            if not col_name:
+                continue
+            if _is_serial_index_header(col_name) or _is_reference_id_header(col_name):
+                continue
+            dec = parse_decimal_cell(row_map.get(col_name))
+            if dec is not None:
+                numeric_columns.setdefault(col_name, []).append(dec)
         raw_rows.append(
             {
                 "sheet": sheet_name,

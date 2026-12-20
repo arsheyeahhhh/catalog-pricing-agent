@@ -650,6 +650,7 @@ def route_to_review_queue(
     *,
     queue_dir: Path | str = DEFAULT_REVIEW_QUEUE_DIR,
     batch_id: str | None = None,
+    catalog_status: str | None = None,
 ) -> Path | None:
     """Upsert low-confidence or new-SKU results into data/review_queue/ by deterministic item_key."""
     if result.decision == "MATCH":
@@ -691,6 +692,7 @@ def route_to_review_queue(
         "item_id": item_key,
         "item_key": item_key,
         "status": existing_status,
+        "catalog_status": catalog_status,
         "batch_id": batch_id,
         "occurrence_count": occurrence_count,
         "created_at": created_at,

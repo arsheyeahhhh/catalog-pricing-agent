@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import shutil
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -21,15 +22,18 @@ from tests.test_resolution import DeterministicCharNgramEmbedding
 
 @pytest.fixture()
 def api_client(tmp_path: Path) -> TestClient:
+    cat_copy = tmp_path / "master_catalog.csv"
+    shutil.copy2(DEFAULT_CATALOG_PATH, cat_copy)
     matcher = HybridSKUMatcher(
-        catalog_path=DEFAULT_CATALOG_PATH,
+        catalog_path=cat_copy,
         use_ephemeral_chroma=True,
         embedding_function=DeterministicCharNgramEmbedding(),
     )
     app = create_app(
         matcher=matcher,
-        catalog_path=DEFAULT_CATALOG_PATH,
-        review_queue_dir=tmp_path,
+        catalog_path=cat_copy,
+        chroma_dir=tmp_path / "chroma_db",
+        review_queue_dir=tmp_path / "review_queue",
         auto_hydrate=False,
     )
     return TestClient(app)

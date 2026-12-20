@@ -21,6 +21,7 @@ ParserStage = Literal[
     "generic_table",
     "summary_only",
     "spreadsheet_mapped",
+    "llm_fallback",
 ]
 ParseStatus = Literal["OK", "PARTIAL_PARSE"]
 
@@ -67,6 +68,8 @@ class ParsedDocument(BaseModel):
     numeric_columns: dict[str, list[Decimal]] = Field(default_factory=dict)
     summary_numeric_columns: dict[str, list[Decimal]] = Field(default_factory=dict)
     is_catalog_like: bool = False
+    llm_verification_status: Literal["LLM_VERIFIED", "LLM_UNVERIFIED"] | None = None
+    llm_reconciliation_diff: Decimal | None = None
 
 
 __all__ = [
