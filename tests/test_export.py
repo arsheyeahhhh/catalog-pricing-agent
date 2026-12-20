@@ -374,7 +374,14 @@ def test_export_endpoints_return_valid_csv_and_xlsx(tmp_path: Path) -> None:
     assert xlsx_get.status_code == 200
     assert "spreadsheetml.sheet" in xlsx_get.headers["content-type"]
     wb_get = load_workbook(io.BytesIO(xlsx_get.content))
-    assert wb_get.sheetnames == ["line_items", "analytics_summary", "brand_summary", "review_queue"]
+    assert wb_get.sheetnames == [
+        "line_items",
+        "analytics_summary",
+        "brand_summary",
+        "review_queue",
+        "document_profile",
+        "numeric_summary",
+    ]
 
     brand_csv = client.get("/api/v1/exports/csv", params={"scope": "brand_summary"})
     assert brand_csv.status_code == 200
@@ -386,7 +393,14 @@ def test_export_endpoints_return_valid_csv_and_xlsx(tmp_path: Path) -> None:
     xlsx_post = client.post("/api/v1/exports/xlsx", json=payload)
     assert xlsx_post.status_code == 200
     wb_post = load_workbook(io.BytesIO(xlsx_post.content))
-    assert wb_post.sheetnames == ["line_items", "analytics_summary", "brand_summary", "review_queue"]
+    assert wb_post.sheetnames == [
+        "line_items",
+        "analytics_summary",
+        "brand_summary",
+        "review_queue",
+        "document_profile",
+        "numeric_summary",
+    ]
 
 
 def test_review_queue_export_deduplicates_duplicate_entries() -> None:

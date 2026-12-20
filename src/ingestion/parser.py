@@ -8,6 +8,7 @@ import os
 import re
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
+from typing import Any
 
 from PIL import Image, UnidentifiedImageError
 from pypdf import PdfReader
@@ -15,10 +16,19 @@ from pypdf.errors import PdfReadError
 
 from src.extraction.schemas import NormalizedProduct, SourceModality
 from src.ingestion.errors import InvoiceParseError
+from src.ingestion.models import DocumentSummaryTotals, ParsedDocument
 from src.ingestion.ocr import run_ocr
 from src.ingestion.preprocess import preprocess_image, render_pdf_pages_to_images
+from src.ingestion.spreadsheet import (
+    SPREADSHEET_EXTENSIONS,
+    detect_currency_code,
+    normalize_date_value,
+    parse_csv_document,
+    parse_decimal_cell,
+    parse_spreadsheet_document,
+)
 
-SUPPORTED_EXTENSIONS = {".csv", ".txt", ".pdf", ".png", ".jpg", ".jpeg"}
+SUPPORTED_EXTENSIONS = {".csv", ".txt", ".pdf", ".xlsx", ".xls", ".png", ".jpg", ".jpeg"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
 DEFAULT_MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 
@@ -800,17 +810,401 @@ def parse_image_invoice(data: bytes, *, filename: str = "") -> list[NormalizedPr
     )
 
 
-def parse_invoice_upload(filename: str, data: bytes) -> list[NormalizedProduct]:
-    """Dispatch invoice upload bytes by file extension (.csv, .txt, .pdf, .png, .jpg, .jpeg)."""
+_SUMMARY_SUBTOTAL_RE = re.compile(r"\b(?:sub[\s-]?total|taxable\s+(?:amount|value))\b", re.IGNORECASE)
+_SUMMARY_TAX_RE = re.compile(r"\b(?:tax\s+amount|total\s+tax|sales\s+tax|tax|gst|cgst|sgst|igst|vat)\b", re.IGNORECASE)
+_SUMMARY_DISCOUNT_RE = re.compile(r"\b(?:discount|rebate|promo|savings)\b", re.IGNORECASE)
+_SUMMARY_GRAND_TOTAL_RE = re.compile(
+    r"\b(?:grand\s+total|total\s+due|amount\s+due|balance\s+due|net\s+payable|total\s+payable|total\s+paid|amount\s+paid|you\s+pay|total)\b",
+    re.IGNORECASE,
+)
+_GENERIC_SKIP_LINE_RE = re.compile(
+    r"^(?:invoice|bill|receipt|tax\s+invoice|gstin|pan|cin|phone|tel|email|www\.|http|"
+    r"bill\s+to|ship\s+to|sold\s+by|customer|address|date|due\s+date|terms|page\s+\d+|"
+    r"thank\s+you|payment|card|cash|upi|description|item|service|particulars|qty|rate|amount|"
+    r"[-=_*#]{3,})",
+    re.IGNORECASE,
+)
+_TRAILING_AMOUNT_RE = re.compile(
+    r"^(?P<label>.+?)\s+(?:(?P<qty>\d+)\s*[x×]\s*)?(?P<amount>(?:INR|Rs\.?|USD|EUR|GBP|₹|\$|€|£)?\s*[\d,]+(?:\.\d{1,2})?)\s*$",
+    re.IGNORECASE,
+)
+_TRAILING_NUMBER_LIST_RE = re.compile(r"(?:INR|Rs\.?|USD|EUR|GBP|₹|\$|€|£)?\s*[\d,]+(?:\.\d{1,2})?", re.IGNORECASE)
+
+
+def _extract_summary_totals(content: str, *, default_currency: str) -> tuple[DocumentSummaryTotals, list[str], str | None]:
+    """Extract subtotal, tax, discount, grand total, dates, and vendor header from arbitrary text."""
+    subtotal: Decimal | None = None
+    tax_amount: Decimal | None = None
+    discount_amount: Decimal | None = None
+    grand_total: Decimal | None = None
+    dates: list[str] = []
+    vendor_name: str | None = None
+
+    for raw_line in content.splitlines():
+        line = " ".join(raw_line.split()).strip()
+        if not line:
+            continue
+
+        norm_date = normalize_date_value(line)
+        if norm_date and norm_date not in dates:
+            dates.append(norm_date)
+
+        if vendor_name is None and not re.match(r"^(?:invoice|bill|receipt|tax\s+invoice|date|page|http|[-=_]{3,})", line, re.I):
+            if len(line) >= 3 and not re.fullmatch(r"[\d\s:/.+-]+", line):
+                vendor_name = line[:80]
+
+        matches = _TRAILING_NUMBER_LIST_RE.findall(line)
+        if not matches:
+            continue
+        last_amount = parse_decimal_cell(matches[-1])
+        if last_amount is None or last_amount < Decimal("0"):
+            continue
+
+        if _SUMMARY_SUBTOTAL_RE.search(line):
+            subtotal = last_amount.quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
+        elif _SUMMARY_DISCOUNT_RE.search(line) and not re.search(r"qty|rate|item", line, re.I):
+            discount_amount = last_amount.quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
+        elif _SUMMARY_TAX_RE.search(line) and not re.search(r"gstin|tax\s+invoice|rate\s+amt", line, re.I):
+            # Ignore percentage-only markers like "GST 18%" without an explicit amount.
+            if "%" not in matches[-1] and not re.search(r"\b\d+\s*%\s*$", line):
+                tax_amount = (tax_amount or Decimal("0.00")) + last_amount.quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
+        elif _SUMMARY_GRAND_TOTAL_RE.search(line) and not re.search(r"sub[\s-]?total", line, re.I):
+            grand_total = last_amount.quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+    currency = detect_currency_code(content, default=default_currency)
+    totals = DocumentSummaryTotals(
+        currency=currency,
+        invoice_date=min(dates) if dates else None,
+        subtotal=subtotal,
+        tax_amount=tax_amount,
+        discount_amount=discount_amount,
+        grand_total=grand_total,
+    )
+    return totals, sorted(set(dates)), vendor_name
+
+
+def _parse_generic_bill_lines(
+    content: str,
+    *,
+    default_vendor: str,
+    source_modality: SourceModality,
+    ocr_confidence: float | None,
+) -> tuple[list[NormalizedProduct], list[dict[str, Any]]]:
+    """Generic multi-column or trailing-amount line extractor for arbitrary bills/receipts."""
+    products: list[NormalizedProduct] = []
+    raw_rows: list[dict[str, Any]] = []
+
+    for raw_line in content.splitlines():
+        line = " ".join(raw_line.replace("\t", "  ").split()).strip()
+        if not line or _GENERIC_SKIP_LINE_RE.match(line):
+            continue
+        if (
+            _SUMMARY_SUBTOTAL_RE.search(line)
+            or _SUMMARY_DISCOUNT_RE.search(line)
+            or _SUMMARY_TAX_RE.search(line)
+            or _SUMMARY_GRAND_TOTAL_RE.search(line)
+        ):
+            continue
+        if re.search(r"https?://", line, re.I):
+            continue
+
+        label = ""
+        qty = 1
+        amount: Decimal | None = None
+        unit_cost: Decimal | None = None
+
+        if "|" in raw_line:
+            parts = [p.strip() for p in raw_line.split("|") if p.strip()]
+            if len(parts) >= 2:
+                maybe_amt = parse_decimal_cell(parts[-1])
+                if maybe_amt is not None and maybe_amt > Decimal("0"):
+                    label = parts[0] if not parts[0].isdigit() else (parts[1] if len(parts) > 2 else "")
+                    amount = maybe_amt
+                    if len(parts) >= 3:
+                        maybe_qty = parse_decimal_cell(parts[-2])
+                        if maybe_qty is not None and maybe_qty >= Decimal("1") and maybe_qty == maybe_qty.to_integral_value():
+                            qty = int(maybe_qty)
+                    unit_cost = (amount / Decimal(qty)).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+        if amount is None:
+            match = _TRAILING_AMOUNT_RE.match(line)
+            if match:
+                cand_label = match.group("label").strip(" -|:•")
+                cand_amt = parse_decimal_cell(match.group("amount"))
+                # Require meaningful alphabetic text and explicit money/decimal or multi-space gap.
+                has_alpha = bool(re.search(r"[a-zA-Z]{2,}", cand_label))
+                has_money_cue = bool(_INLINE_PRICE_RE.search(raw_line)) or bool(
+                    re.search(r"\.\d{2}\s*$", match.group("amount").strip())
+                )
+                if has_alpha and has_money_cue and cand_amt is not None and cand_amt > Decimal("0"):
+                    label = cand_label
+                    qty = int(match.group("qty")) if match.group("qty") else 1
+                    amount = cand_amt
+                    unit_cost = (amount / Decimal(qty)).quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+        if not label or amount is None or unit_cost is None:
+            continue
+        if len(label) < 2 or re.fullmatch(r"[\d\s.,:%/-]+", label):
+            continue
+
+        weight_val, weight_unit, parsed_pack = _parse_size_and_pack("", label)
+        pack_qty = max(qty, parsed_pack)
+        conf = 0.72 if ocr_confidence is None else min(0.72, ocr_confidence)
+        product = NormalizedProduct(
+            brand=default_vendor,
+            product_name=label,
+            variant_or_shade=None,
+            net_weight_value=weight_val,
+            net_weight_unit=weight_unit,
+            pack_quantity=pack_qty,
+            unit_cost=unit_cost,
+            mrp=None,
+            extraction_confidence=conf,
+            source_modality=source_modality,
+            ocr_confidence=ocr_confidence,
+        )
+        products.append(product)
+        raw_rows.append(
+            {
+                "brand": default_vendor,
+                "product_name": label,
+                "category": "General Expense",
+                "quantity": pack_qty,
+                "unit_cost": unit_cost,
+                "line_total": amount.quantize(_MONEY_QUANT, rounding=ROUND_HALF_UP),
+                "mrp": None,
+            }
+        )
+
+    return products, raw_rows
+
+
+def _parse_text_to_document(
+    *,
+    filename: str,
+    file_format: str,
+    content: str,
+    source_modality: SourceModality,
+    ocr_confidence: float | None = None,
+    page_count: int | None = None,
+) -> ParsedDocument:
+    """Multi-stage extractor: known vendors -> generic table/lines -> partial summary recovery."""
+    default_currency = detect_currency_code(content, default="INR")
+    summary_totals, dates, vendor_header = _extract_summary_totals(content, default_currency=default_currency)
+    fallback_vendor = vendor_header or re.sub(r"[_-]+", " ", Path(filename).stem).strip() or "Unknown Vendor"
+    warnings: list[str] = []
+
+    # Stage (a): Known-vendor fast paths (Nykaa multi-line, B2B pipe/whitespace, Amazon order summary).
+    if _is_nykaa_multiline_invoice(content):
+        nykaa_items = _parse_nykaa_multiline_invoice(
+            content,
+            source_modality=source_modality,
+            ocr_confidence=ocr_confidence,
+        )
+        if nykaa_items:
+            raw_rows = [
+                {
+                    "brand": p.brand,
+                    "product_name": p.product_name,
+                    "category": "Beauty & Personal Care",
+                    "quantity": p.pack_quantity,
+                    "unit_cost": p.unit_cost,
+                    "line_total": p.unit_cost,
+                    "mrp": p.mrp,
+                }
+                for p in nykaa_items
+            ]
+            return ParsedDocument(
+                filename=filename,
+                file_format=file_format,
+                document_type="catalog_invoice",
+                source_modality=source_modality,
+                parser_stage="known_vendor",
+                parse_status="OK",
+                warnings=warnings,
+                page_count=page_count,
+                currency=summary_totals.currency or default_currency,
+                vendor_name="Nykaa E-Retail Limited",
+                date_values=dates,
+                summary_totals=summary_totals,
+                products=nykaa_items,
+                raw_rows=raw_rows,
+            )
+
+    b2b_items: list[NormalizedProduct] = []
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("-") or stripped.startswith("Notes"):
+            continue
+        if "|" in stripped:
+            parts = [part.strip() for part in stripped.split("|")]
+            if len(parts) >= 7 and parts[0].isdigit():
+                b2b_items.append(
+                    _build_product_from_text_fields(
+                        description=parts[2],
+                        size_text=parts[3],
+                        rate_text=parts[5],
+                        mrp_text=parts[6],
+                        confidence=0.85 if ocr_confidence is None else min(0.85, ocr_confidence),
+                        source_modality=source_modality,
+                        ocr_confidence=ocr_confidence,
+                    )
+                )
+                continue
+        match = _WHITESPACE_ROW_RE.match(stripped)
+        if match:
+            b2b_items.append(
+                _build_product_from_text_fields(
+                    description=match.group("desc"),
+                    size_text=match.group("size"),
+                    rate_text=match.group("rate"),
+                    mrp_text=match.group("mrp"),
+                    confidence=0.85 if ocr_confidence is None else min(0.85, ocr_confidence),
+                    source_modality=source_modality,
+                    ocr_confidence=ocr_confidence,
+                )
+            )
+    if b2b_items:
+        raw_rows = [
+            {
+                "brand": p.brand,
+                "product_name": p.product_name,
+                "category": "Beauty & Personal Care",
+                "quantity": p.pack_quantity,
+                "unit_cost": p.unit_cost,
+                "line_total": p.unit_cost,
+                "mrp": p.mrp,
+            }
+            for p in b2b_items
+        ]
+        return ParsedDocument(
+            filename=filename,
+            file_format=file_format,
+            document_type="catalog_invoice",
+            source_modality=source_modality,
+            parser_stage="known_vendor",
+            parse_status="OK",
+            warnings=warnings,
+            page_count=page_count,
+            currency=summary_totals.currency or default_currency,
+            vendor_name=vendor_header,
+            date_values=dates,
+            summary_totals=summary_totals,
+            products=b2b_items,
+            raw_rows=raw_rows,
+        )
+
+    if _is_order_summary_text(content):
+        summary_modality: SourceModality = (
+            source_modality if source_modality in {"scanned_pdf", "handwritten"} else "order_summary"
+        )
+        summary_items = _parse_order_summary(
+            content,
+            source_modality=summary_modality,
+            ocr_confidence=ocr_confidence,
+        )
+        if summary_items:
+            raw_rows = [
+                {
+                    "brand": p.brand,
+                    "product_name": p.product_name,
+                    "category": "Consumer Order",
+                    "quantity": p.pack_quantity,
+                    "unit_cost": p.unit_cost,
+                    "line_total": p.unit_cost,
+                    "mrp": p.mrp,
+                }
+                for p in summary_items
+            ]
+            return ParsedDocument(
+                filename=filename,
+                file_format=file_format,
+                document_type="order_summary",
+                source_modality=summary_modality,
+                parser_stage="known_vendor",
+                parse_status="OK",
+                warnings=warnings,
+                page_count=page_count,
+                currency=summary_totals.currency or default_currency,
+                vendor_name=vendor_header,
+                date_values=dates,
+                summary_totals=summary_totals,
+                products=summary_items,
+                raw_rows=raw_rows,
+            )
+
+    # Stage (b): Generic bill / receipt / utility / SaaS line-item extractor.
+    gen_modality: SourceModality = (
+        source_modality if source_modality in {"scanned_pdf", "handwritten"} else "generic_bill"
+    )
+    generic_items, generic_rows = _parse_generic_bill_lines(
+        content,
+        default_vendor=fallback_vendor,
+        source_modality=gen_modality,
+        ocr_confidence=ocr_confidence,
+    )
+    if generic_items:
+        doc_type = "receipt" if "receipt" in content.lower() else "general_bill"
+        if not summary_totals.has_any_amount():
+            warnings.append("No explicit subtotal/tax/grand total detected; rollup uses extracted line items.")
+        return ParsedDocument(
+            filename=filename,
+            file_format=file_format,
+            document_type=doc_type,  # type: ignore[arg-type]
+            source_modality=gen_modality,
+            parser_stage="generic_table",
+            parse_status="PARTIAL_PARSE" if warnings else "OK",
+            warnings=warnings,
+            page_count=page_count,
+            currency=summary_totals.currency or default_currency,
+            vendor_name=fallback_vendor,
+            date_values=dates,
+            summary_totals=summary_totals,
+            products=generic_items,
+            raw_rows=generic_rows,
+        )
+
+    # Stage (c): Partial-parse recovery when summary totals exist without clean line items.
+    if summary_totals.has_any_amount():
+        warnings.append(
+            "Recovered document summary totals without structured line items (PARTIAL_PARSE)."
+        )
+        return ParsedDocument(
+            filename=filename,
+            file_format=file_format,
+            document_type="general_bill",
+            source_modality=gen_modality,
+            parser_stage="summary_only",
+            parse_status="PARTIAL_PARSE",
+            warnings=warnings,
+            page_count=page_count,
+            currency=summary_totals.currency or default_currency,
+            vendor_name=fallback_vendor,
+            date_values=dates,
+            summary_totals=summary_totals,
+            products=[],
+            raw_rows=[],
+        )
+
+    raise InvoiceParseError(
+        "unparseable_invoice",
+        "No valid invoice line items or summary totals could be parsed from text content.",
+        status_code=422,
+    )
+
+
+def parse_document_upload(filename: str, data: bytes) -> ParsedDocument:
+    """Universal upload entrypoint returning a ParsedDocument for any supported format."""
     ext = Path(filename or "").suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
         raise InvoiceParseError(
             "unsupported_file_type",
-            f"Unsupported file type '{ext or 'unknown'}'. Expected one of: .csv, .txt, .pdf, .png, .jpg, .jpeg.",
+            f"Unsupported file type '{ext or 'unknown'}'. Expected one of: {', '.join(sorted(SUPPORTED_EXTENSIONS))}.",
             status_code=400,
         )
     if not data or not data.strip():
         raise InvoiceParseError("empty_file", "Uploaded invoice file is empty.", status_code=400)
+
     max_bytes = get_max_upload_bytes()
     if len(data) > max_bytes:
         raise InvoiceParseError(
@@ -819,15 +1213,132 @@ def parse_invoice_upload(filename: str, data: bytes) -> list[NormalizedProduct]:
             status_code=413,
         )
 
-    if ext == ".pdf":
-        return parse_pdf_invoice(data)
-    if ext in IMAGE_EXTENSIONS:
-        return parse_image_invoice(data, filename=filename)
+    if ext in SPREADSHEET_EXTENSIONS:
+        return parse_spreadsheet_document(filename, data)
 
-    text = data.decode("utf-8", errors="replace")
     if ext == ".csv":
-        return parse_csv_invoice(text)
-    return parse_txt_invoice(text, source_modality="native_text")
+        return parse_csv_document(filename, data.decode("utf-8", errors="replace"))
+
+    if ext == ".pdf":
+        try:
+            reader = PdfReader(io.BytesIO(data))
+        except (PdfReadError, ValueError, OSError) as exc:
+            raise InvoiceParseError(
+                "corrupt_pdf",
+                f"PDF file could not be read: {exc}",
+                status_code=422,
+            ) from exc
+
+        if reader.is_encrypted:
+            try:
+                decrypted = reader.decrypt("")
+            except Exception as exc:
+                raise InvoiceParseError(
+                    "encrypted_pdf",
+                    "PDF invoice is password-protected/encrypted.",
+                    status_code=400,
+                ) from exc
+            if not decrypted:
+                raise InvoiceParseError(
+                    "encrypted_pdf",
+                    "PDF invoice is password-protected/encrypted.",
+                    status_code=400,
+                )
+
+        try:
+            extracted_pages = [page.extract_text() or "" for page in reader.pages]
+        except (PdfReadError, ValueError, OSError) as exc:
+            raise InvoiceParseError(
+                "corrupt_pdf",
+                f"PDF text extraction failed: {exc}",
+                status_code=422,
+            ) from exc
+
+        page_count = len(reader.pages)
+        combined_text = "\n".join(extracted_pages).strip()
+        if not combined_text:
+            ocr_enabled = os.getenv("ENABLE_PDF_OCR", "false").strip().lower() == "true"
+            if not ocr_enabled:
+                raise InvoiceParseError(
+                    "ocr_disabled",
+                    "PDF contained no extractable text (scanned/image PDF). ENABLE_PDF_OCR is false; enable OCR or upload CSV/TXT.",
+                    status_code=400,
+                )
+            page_images = render_pdf_pages_to_images(data)
+            cleaned_images = [preprocess_image(img, mode="scanned")[0] for img in page_images]
+            ocr_result = run_ocr(cleaned_images)
+            if not ocr_result.text:
+                raise InvoiceParseError(
+                    "scanned_pdf",
+                    "PDF contained no extractable text (scanned/image PDF). Enable OCR or upload CSV/TXT.",
+                    status_code=400,
+                )
+            return _parse_text_to_document(
+                filename=filename,
+                file_format="pdf",
+                content=ocr_result.text,
+                source_modality=ocr_result.detected_modality,
+                ocr_confidence=ocr_result.confidence,
+                page_count=page_count,
+            )
+
+        return _parse_text_to_document(
+            filename=filename,
+            file_format="pdf",
+            content=combined_text,
+            source_modality="native_text",
+            page_count=page_count,
+        )
+
+    if ext in IMAGE_EXTENSIONS:
+        try:
+            image = Image.open(io.BytesIO(data))
+            image.load()
+        except (UnidentifiedImageError, OSError) as exc:
+            raise InvoiceParseError(
+                "corrupt_image",
+                f"Image file could not be read: {exc}",
+                status_code=422,
+            ) from exc
+
+        is_handwritten = "handwrit" in filename.lower()
+        mode = "handwritten" if is_handwritten else "photo"
+        cleaned, _ = preprocess_image(image, mode=mode)
+        ocr_result = run_ocr([cleaned], is_handwritten_hint=is_handwritten)
+        if not ocr_result.text:
+            raise InvoiceParseError(
+                "ocr_empty",
+                "OCR extracted no text from the uploaded image.",
+                status_code=422,
+            )
+        return _parse_text_to_document(
+            filename=filename,
+            file_format=ext.lstrip("."),
+            content=ocr_result.text,
+            source_modality=ocr_result.detected_modality,
+            ocr_confidence=ocr_result.confidence,
+            page_count=1,
+        )
+
+    return _parse_text_to_document(
+        filename=filename,
+        file_format="txt",
+        content=data.decode("utf-8", errors="replace"),
+        source_modality="native_text",
+        page_count=1,
+    )
+
+
+def parse_invoice_upload(filename: str, data: bytes) -> list[NormalizedProduct]:
+    """Dispatch invoice upload bytes by file extension (.csv, .txt, .pdf, .xlsx, .xls, images)."""
+    doc = parse_document_upload(filename, data)
+    if not doc.products:
+        raise InvoiceParseError(
+            "unparseable_invoice",
+            "No valid invoice line items could be parsed from the uploaded file.",
+            status_code=422,
+        )
+    return doc.products
 
 
 __all__ = [
@@ -837,6 +1348,7 @@ __all__ = [
     "SUPPORTED_EXTENSIONS",
     "get_max_upload_bytes",
     "parse_csv_invoice",
+    "parse_document_upload",
     "parse_image_invoice",
     "parse_invoice_upload",
     "parse_pdf_invoice",

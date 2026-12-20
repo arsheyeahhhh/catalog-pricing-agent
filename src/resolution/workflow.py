@@ -55,6 +55,7 @@ def build_catalog_pricing_graph(
     matcher: HybridSKUMatcher | None = None,
     resolver: Callable[[NormalizedProduct], ResolutionResult] | None = None,
     review_queue_dir: Path | str = DEFAULT_REVIEW_QUEUE_DIR,
+    batch_id: str | None = None,
 ) -> Any:
     """Build and compile the catalog-pricing LangGraph workflow."""
     resolve_fn = resolver or (lambda product: resolve_sku(product, matcher=matcher))
@@ -100,6 +101,7 @@ def build_catalog_pricing_graph(
             resolution,
             state["product"],
             queue_dir=review_queue_dir,
+            batch_id=batch_id,
         )
         return {
             "final_status": "REVIEW_QUEUED",
@@ -144,12 +146,14 @@ def run_pricing_workflow(
     matcher: HybridSKUMatcher | None = None,
     resolver: Callable[[NormalizedProduct], ResolutionResult] | None = None,
     review_queue_dir: Path | str = DEFAULT_REVIEW_QUEUE_DIR,
+    batch_id: str | None = None,
 ) -> AgentWorkflowState:
     """Run a single NormalizedProduct through the compiled LangGraph workflow."""
     compiled = build_catalog_pricing_graph(
         matcher=matcher,
         resolver=resolver,
         review_queue_dir=review_queue_dir,
+        batch_id=batch_id,
     )
     initial_state: AgentWorkflowState = {
         "product": product,

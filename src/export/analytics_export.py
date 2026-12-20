@@ -21,6 +21,9 @@ LINE_ITEMS_COLUMNS: list[str] = [
     "sku_id",
     "brand",
     "product_name",
+    "raw_product_name",
+    "source_sku_code",
+    "source_order_id",
     "variant_or_shade",
     "net_weight_value",
     "net_weight_unit",
@@ -58,11 +61,31 @@ BRAND_SUMMARY_COLUMNS: list[str] = [
     "top_review_reason",
 ]
 
+DOCUMENT_PROFILE_COLUMNS: list[str] = ["field", "value"]
+
+NUMERIC_SUMMARY_COLUMNS: list[str] = [
+    "column",
+    "unit",
+    "count",
+    "sum",
+    "min",
+    "median",
+    "mean",
+    "max",
+]
+
 REVIEW_QUEUE_COLUMNS: list[str] = [
+    "item_id",
     "filename",
+    "status",
+    "batch_id",
     "occurrence_count",
     "created_at",
     "updated_at",
+    "reviewed_at",
+    "reviewer",
+    "reviewer_note",
+    "promoted_sku_id",
     "brand",
     "product_name",
     "variant_or_shade",
@@ -97,6 +120,11 @@ _TWO_DP_COLUMNS = {
     "mrp",
     "total_unit_cost",
     "avg_unit_cost",
+    "sum",
+    "min",
+    "median",
+    "mean",
+    "max",
 }
 _FOUR_DP_COLUMNS = {
     "gross_margin_ratio",
@@ -175,11 +203,15 @@ def build_line_items_rows(processed_items: Sequence[Any]) -> list[dict[str, Any]
         product_mrp = _to_decimal(product.get("mrp"))
         mrp_missing = effective_mrp is None and product_mrp is None
 
+        identifiers = _as_dict(product.get("source_identifiers"))
         rows.append(
             {
                 "sku_id": pricing.get("sku_id") or best_match.get("sku_id"),
                 "brand": product.get("brand"),
                 "product_name": product.get("product_name"),
+                "raw_product_name": product.get("raw_product_name") or product.get("product_name"),
+                "source_sku_code": identifiers.get("source_sku_code"),
+                "source_order_id": identifiers.get("source_order_id"),
                 "variant_or_shade": product.get("variant_or_shade"),
                 "net_weight_value": _to_decimal(product.get("net_weight_value")),
                 "net_weight_unit": product.get("net_weight_unit"),
@@ -227,16 +259,27 @@ def _review_dedup_key(entry: Mapping[str, Any], product: Mapping[str, Any]) -> s
     )
 
 
-def _classify_catalog_status(product: Mapping[str, Any], reasons: Sequence[Any]) -> str:
+def _classify_catalog_status(
+    product: Mapping[str, Any],
+    reasons: Sequence[Any],
+    *,
+    catalog_applicability: str = "CATALOG_APPLICABLE",
+) -> str:
     reason_set = {str(r).strip().lower() for r in reasons if r}
     brand = str(product.get("brand") or "").strip()
     product_name = str(product.get("product_name") or "").strip()
     if not brand or not product_name or (reason_set & _PARSE_ERROR_REASONS):
         return "PARSE_ERROR"
+    if catalog_applicability == "CATALOG_NOT_APPLICABLE":
+        return "CATALOG_NOT_APPLICABLE"
     return "CATALOG_GAP"
 
 
-def build_review_queue_rows(review_queue_items: Sequence[Any]) -> list[dict[str, Any]]:
+def build_review_queue_rows(
+    review_queue_items: Sequence[Any],
+    *,
+    catalog_applicability: str = "CATALOG_APPLICABLE",
+) -> list[dict[str, Any]]:
     """Flatten pending review-queue entries into deduplicated export rows."""
     rows: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
@@ -254,17 +297,33 @@ def build_review_queue_rows(review_queue_items: Sequence[Any]) -> list[dict[str,
 
         rows.append(
             {
+                "item_id": entry.get("item_id") or entry.get("item_key"),
                 "filename": entry.get("filename"),
+                "status": entry.get("status") or "pending",
+                "batch_id": entry.get("batch_id"),
                 "occurrence_count": int(entry.get("occurrence_count") or 1),
                 "created_at": entry.get("created_at"),
                 "updated_at": entry.get("updated_at") or entry.get("created_at"),
+                "reviewed_at": entry.get("reviewed_at"),
+                "reviewer": entry.get("reviewer"),
+                "reviewer_note": entry.get("reviewer_note"),
+                "promoted_sku_id": entry.get("promoted_sku_id"),
                 "brand": product.get("brand"),
                 "product_name": product.get("product_name"),
                 "variant_or_shade": product.get("variant_or_shade"),
                 "source_modality": product.get("source_modality", "native_text"),
                 "ocr_confidence": _to_decimal(product.get("ocr_confidence")),
                 "decision": resolution.get("decision"),
-                "catalog_status": _classify_catalog_status(product, reasons),
+                "catalog_status": str(
+                    entry.get("catalog_status")
+                    or _classify_catalog_status(
+                        product,
+                        reasons,
+                        catalog_applicability=str(
+                            product.get("catalog_applicability") or catalog_applicability
+                        ),
+                    )
+                ),
                 "confidence": _to_decimal(resolution.get("confidence")),
                 "best_candidate_sku": best_match.get("sku_id"),
                 "unit_cost": _to_decimal(product.get("unit_cost")),
@@ -273,6 +332,9 @@ def build_review_queue_rows(review_queue_items: Sequence[Any]) -> list[dict[str,
             }
         )
     return rows
+
+
+build_entity_summary_rows = None  # initialized right after build_brand_summary_rows
 
 
 def build_brand_summary_rows(processed_items: Sequence[Any]) -> list[dict[str, Any]]:
@@ -339,6 +401,94 @@ def build_brand_summary_rows(processed_items: Sequence[Any]) -> list[dict[str, A
     return summary_rows
 
 
+build_entity_summary_rows = build_brand_summary_rows
+
+
+def build_document_profile_rows(universal_analytics: Any) -> list[dict[str, Any]]:
+    """Flatten document profile and reconciliation summary into field/value rows."""
+    if universal_analytics is None:
+        return []
+    data = _as_dict(universal_analytics)
+    profile = _as_dict(data.get("profile"))
+    reconciliation = _as_dict(data.get("reconciliation"))
+    quality_flags = data.get("quality_flags") or []
+
+    return [
+        {"field": "filename", "value": profile.get("filename")},
+        {"field": "file_format", "value": profile.get("file_format")},
+        {"field": "document_type", "value": profile.get("document_type")},
+        {"field": "source_modality", "value": profile.get("source_modality")},
+        {"field": "parser_stage", "value": profile.get("parser_stage")},
+        {"field": "parse_status", "value": profile.get("parse_status")},
+        {"field": "catalog_applicability", "value": profile.get("catalog_applicability")},
+        {"field": "currency", "value": profile.get("currency")},
+        {"field": "vendor_name", "value": profile.get("vendor_name")},
+        {"field": "sheet_names", "value": ";".join(str(s) for s in (profile.get("sheet_names") or []))},
+        {"field": "page_count", "value": profile.get("page_count")},
+        {"field": "row_count", "value": profile.get("row_count")},
+        {"field": "date_min", "value": profile.get("date_min")},
+        {"field": "date_max", "value": profile.get("date_max")},
+        {"field": "computed_line_sum", "value": _to_decimal(reconciliation.get("computed_line_sum"))},
+        {"field": "reported_subtotal", "value": _to_decimal(reconciliation.get("reported_subtotal"))},
+        {"field": "reported_tax", "value": _to_decimal(reconciliation.get("reported_tax"))},
+        {"field": "reported_discount", "value": _to_decimal(reconciliation.get("reported_discount"))},
+        {"field": "reported_grand_total", "value": _to_decimal(reconciliation.get("reported_grand_total"))},
+        {"field": "expected_grand_total", "value": _to_decimal(reconciliation.get("expected_grand_total"))},
+        {"field": "reconciliation_diff", "value": _to_decimal(reconciliation.get("reconciliation_diff"))},
+        {"field": "reconciliation_status", "value": reconciliation.get("status")},
+        {"field": "quality_flags", "value": ";".join(str(f) for f in quality_flags)},
+        {"field": "warnings", "value": ";".join(str(w) for w in (profile.get("warnings") or []))},
+    ]
+
+
+def build_numeric_summary_rows(universal_analytics: Any) -> list[dict[str, Any]]:
+    """Flatten exact Decimal item-level numeric column statistics into export rows."""
+    if universal_analytics is None:
+        return []
+    data = _as_dict(universal_analytics)
+    stats = data.get("numeric_stats") or []
+    rows: list[dict[str, Any]] = []
+    for raw_stat in stats:
+        stat = _as_dict(raw_stat)
+        rows.append(
+            {
+                "column": stat.get("column"),
+                "unit": stat.get("unit", "currency"),
+                "count": stat.get("count"),
+                "sum": _to_decimal(stat.get("sum")),
+                "min": _to_decimal(stat.get("min")),
+                "median": _to_decimal(stat.get("median")),
+                "mean": _to_decimal(stat.get("mean")),
+                "max": _to_decimal(stat.get("max")),
+            }
+        )
+    return rows
+
+
+def build_sheet_rollup_rows(universal_analytics: Any) -> list[dict[str, Any]]:
+    """Flatten skipped summary/analytics sheet numeric rollups separately from item stats."""
+    if universal_analytics is None:
+        return []
+    data = _as_dict(universal_analytics)
+    rollups = data.get("summary_rollups") or []
+    rows: list[dict[str, Any]] = []
+    for raw_stat in rollups:
+        stat = _as_dict(raw_stat)
+        rows.append(
+            {
+                "column": stat.get("column"),
+                "unit": stat.get("unit", "currency"),
+                "count": stat.get("count"),
+                "sum": _to_decimal(stat.get("sum")),
+                "min": _to_decimal(stat.get("min")),
+                "median": _to_decimal(stat.get("median")),
+                "mean": _to_decimal(stat.get("mean")),
+                "max": _to_decimal(stat.get("max")),
+            }
+        )
+    return rows
+
+
 def build_analytics_summary_rows(
     processed_items: Sequence[Any],
     review_queue_items: Sequence[Any],
@@ -352,7 +502,9 @@ def build_analytics_summary_rows(
     approved_count = sum(1 for row in line_rows if row["final_status"] == "APPROVED")
     anomaly_flagged_count = sum(1 for row in line_rows if row["final_status"] == "ANOMALY_FLAGGED")
     review_queued_count = sum(1 for row in line_rows if row["final_status"] == "REVIEW_QUEUED")
-    pending_review_queue_count = len(dedup_queue_rows)
+    pending_review_queue_count = sum(
+        1 for row in dedup_queue_rows if str(row.get("status") or "pending").lower() == "pending"
+    )
     unmatched_catalog_gap_count = sum(1 for row in line_rows if row["resolution_decision"] == "NEW_SKU")
 
     effective_costs = [row["effective_unit_cost"] for row in line_rows if row["effective_unit_cost"] is not None]
@@ -459,9 +611,15 @@ def _write_sheet(ws: Any, columns: Sequence[str], rows: Sequence[Mapping[str, An
 def export_to_xlsx_bytes(
     processed_items: Sequence[Any],
     review_queue_items: Sequence[Any],
+    *,
+    universal_analytics: Any = None,
 ) -> bytes:
-    """Build a 4-sheet Excel workbook (line_items, analytics_summary, brand_summary, review_queue)."""
+    """Build a 4-sheet Excel workbook (6 sheets when universal_analytics is supplied)."""
     workbook = Workbook()
+    catalog_applicability = "CATALOG_APPLICABLE"
+    if universal_analytics is not None:
+        profile = _as_dict(_as_dict(universal_analytics).get("profile"))
+        catalog_applicability = str(profile.get("catalog_applicability") or "CATALOG_APPLICABLE")
 
     line_ws = workbook.active
     line_ws.title = "line_items"
@@ -478,7 +636,29 @@ def export_to_xlsx_bytes(
     _write_sheet(brand_ws, BRAND_SUMMARY_COLUMNS, build_brand_summary_rows(processed_items))
 
     queue_ws = workbook.create_sheet(title="review_queue")
-    _write_sheet(queue_ws, REVIEW_QUEUE_COLUMNS, build_review_queue_rows(review_queue_items))
+    _write_sheet(
+        queue_ws,
+        REVIEW_QUEUE_COLUMNS,
+        build_review_queue_rows(review_queue_items, catalog_applicability=catalog_applicability),
+    )
+
+    if universal_analytics is not None:
+        profile_ws = workbook.create_sheet(title="document_profile")
+        _write_sheet(
+            profile_ws,
+            DOCUMENT_PROFILE_COLUMNS,
+            build_document_profile_rows(universal_analytics),
+        )
+        numeric_ws = workbook.create_sheet(title="numeric_summary")
+        _write_sheet(
+            numeric_ws,
+            NUMERIC_SUMMARY_COLUMNS,
+            build_numeric_summary_rows(universal_analytics),
+        )
+        rollup_rows = build_sheet_rollup_rows(universal_analytics)
+        if rollup_rows:
+            rollup_ws = workbook.create_sheet(title="sheet_rollups")
+            _write_sheet(rollup_ws, NUMERIC_SUMMARY_COLUMNS, rollup_rows)
 
     out = io.BytesIO()
     workbook.save(out)
@@ -488,13 +668,19 @@ def export_to_xlsx_bytes(
 __all__ = [
     "ANALYTICS_SUMMARY_COLUMNS",
     "BRAND_SUMMARY_COLUMNS",
+    "DOCUMENT_PROFILE_COLUMNS",
     "LINE_ITEMS_COLUMNS",
     "NO_MRP_MARGIN_LABEL",
+    "NUMERIC_SUMMARY_COLUMNS",
     "REVIEW_QUEUE_COLUMNS",
     "build_analytics_summary_rows",
     "build_brand_summary_rows",
+    "build_document_profile_rows",
+    "build_entity_summary_rows",
     "build_line_items_rows",
+    "build_numeric_summary_rows",
     "build_review_queue_rows",
+    "build_sheet_rollup_rows",
     "export_to_csv_bytes",
     "export_to_xlsx_bytes",
 ]

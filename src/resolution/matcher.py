@@ -238,12 +238,24 @@ def _evaluate_attributes(
 def _build_default_cpu_embedding_function(
     model_name: str = DEFAULT_EMBEDDING_MODEL,
 ) -> EmbeddingFunction[Documents]:
-    """Create ChromaDB's SentenceTransformer embedding function pinned to CPU."""
+    """Create ChromaDB's SentenceTransformer embedding function honoring EMBEDDING_DEVICE safely."""
     from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
+
+    device = "cpu"
+    try:
+        from src.core.compute_telemetry import probe_compute_telemetry
+
+        report = probe_compute_telemetry()
+        for stage in report.stages:
+            if stage.stage == "embeddings" and stage.device == "cuda":
+                device = "cuda"
+                break
+    except Exception:
+        device = "cpu"
 
     return SentenceTransformerEmbeddingFunction(
         model_name=model_name,
-        device="cpu",
+        device=device,
         normalize_embeddings=True,
     )
 
@@ -353,6 +365,77 @@ class HybridSKUMatcher:
         self._tokenized_docs = [_tokenize(doc) for doc in self._documents]
         self._bm25 = BM25Okapi(self._tokenized_docs)
         self._collection = self._sync_collection(force_rebuild=True)
+        return int(self._collection.count())
+
+    def upsert_catalog_record(self, record: CatalogRecord) -> int:
+        """Incrementally upsert a promoted SKU into master_catalog.csv, BM25, and ChromaDB."""
+        updated_catalog: list[CatalogRecord] = []
+        replaced = False
+        for existing in self.catalog:
+            if existing.sku_id == record.sku_id:
+                updated_catalog.append(record)
+                replaced = True
+            else:
+                updated_catalog.append(existing)
+        if not replaced:
+            updated_catalog.append(record)
+
+        fieldnames = [
+            "sku_id",
+            "brand",
+            "product_name",
+            "variant_or_shade",
+            "category",
+            "net_weight_value",
+            "net_weight_unit",
+            "pack_quantity",
+            "mrp",
+            "baseline_cost",
+            "currency",
+        ]
+        self._catalog_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._catalog_path.with_suffix(".csv.tmp")
+        with tmp_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fieldnames)
+            writer.writeheader()
+            for row in updated_catalog:
+                writer.writerow(
+                    {
+                        "sku_id": row.sku_id,
+                        "brand": row.brand,
+                        "product_name": row.product_name,
+                        "variant_or_shade": row.variant_or_shade or "",
+                        "category": row.category,
+                        "net_weight_value": _format_decimal_compact(row.net_weight_value),
+                        "net_weight_unit": row.net_weight_unit,
+                        "pack_quantity": row.pack_quantity,
+                        "mrp": format(row.mrp.quantize(Decimal("0.01")), "f"),
+                        "baseline_cost": format(row.baseline_cost.quantize(Decimal("0.01")), "f"),
+                        "currency": row.currency,
+                    }
+                )
+        tmp_path.replace(self._catalog_path)
+
+        # Incremental index update without deleting/wiping existing vectors.
+        self.catalog = updated_catalog
+        self._records_by_sku = {r.sku_id: r for r in self.catalog}
+        self._documents = [_catalog_search_text(r) for r in self.catalog]
+        self._tokenized_docs = [_tokenize(doc) for doc in self._documents]
+        self._bm25 = BM25Okapi(self._tokenized_docs)
+
+        search_doc = _catalog_search_text(record)
+        self._collection.upsert(
+            ids=[record.sku_id],
+            documents=[search_doc],
+            metadatas=[
+                {
+                    "brand": record.brand,
+                    "product_name": record.product_name,
+                    "variant_or_shade": record.variant_or_shade or "",
+                    "pack_quantity": record.pack_quantity,
+                }
+            ],
+        )
         return int(self._collection.count())
 
     def _compute_bm25_scores(self, query_text: str) -> dict[str, float]:
@@ -530,6 +613,8 @@ def _review_slug(brand: str, product_name: str) -> str:
 def compute_review_item_key(product: NormalizedProduct | dict[str, Any]) -> str:
     """Compute a deterministic SHA-256 item key so re-uploads upsert rather than duplicate."""
     data = product.model_dump(mode="json") if isinstance(product, NormalizedProduct) else dict(product)
+    identifiers = data.get("source_identifiers") or {}
+    sku_code = identifiers.get("source_sku_code", "") if isinstance(identifiers, dict) else ""
 
     def _norm_str(val: Any) -> str:
         return " ".join(str(val or "").strip().lower().split())
@@ -545,6 +630,7 @@ def compute_review_item_key(product: NormalizedProduct | dict[str, Any]) -> str:
     canonical = "|".join(
         [
             _norm_str(data.get("brand")),
+            _norm_str(sku_code),
             _norm_str(data.get("product_name")),
             _norm_str(data.get("variant_or_shade")),
             _norm_num(data.get("net_weight_value")),
@@ -563,6 +649,7 @@ def route_to_review_queue(
     product: NormalizedProduct,
     *,
     queue_dir: Path | str = DEFAULT_REVIEW_QUEUE_DIR,
+    batch_id: str | None = None,
 ) -> Path | None:
     """Upsert low-confidence or new-SKU results into data/review_queue/ by deterministic item_key."""
     if result.decision == "MATCH":
@@ -577,20 +664,44 @@ def route_to_review_queue(
 
     created_at = now_iso
     occurrence_count = 1
+    existing_status = "pending"
+    audit_log: list[dict[str, Any]] = []
+    reviewer = None
+    reviewed_at = None
+    reviewer_note = None
+    reject_reason = None
+    promoted_sku_id = None
     if out_path.exists():
         try:
             existing = json.loads(out_path.read_text(encoding="utf-8"))
             if isinstance(existing, dict):
                 created_at = str(existing.get("created_at") or now_iso)
                 occurrence_count = int(existing.get("occurrence_count", 1)) + 1
+                existing_status = str(existing.get("status") or "pending")
+                audit_log = list(existing.get("audit_log") or [])
+                reviewer = existing.get("reviewer")
+                reviewed_at = existing.get("reviewed_at")
+                reviewer_note = existing.get("reviewer_note")
+                reject_reason = existing.get("reject_reason")
+                promoted_sku_id = existing.get("promoted_sku_id")
         except (OSError, json.JSONDecodeError, ValueError):
             pass
 
     payload = {
+        "item_id": item_key,
         "item_key": item_key,
+        "status": existing_status,
+        "batch_id": batch_id,
         "occurrence_count": occurrence_count,
         "created_at": created_at,
         "updated_at": now_iso,
+        "last_seen_at": now_iso,
+        "reviewer": reviewer,
+        "reviewed_at": reviewed_at,
+        "reviewer_note": reviewer_note,
+        "reject_reason": reject_reason,
+        "promoted_sku_id": promoted_sku_id,
+        "audit_log": audit_log,
         "product": product.model_dump(mode="json"),
         "resolution": result.model_dump(mode="json"),
     }

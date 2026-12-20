@@ -1,0 +1,343 @@
+"""Document-agnostic deterministic Decimal analytics and reconciliation engine."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from src.ingestion.models import ParsedDocument
+
+MONEY_QUANT = Decimal("0.01")
+RATIO_QUANT = Decimal("0.0001")
+RECONCILIATION_TOLERANCE = Decimal("0.05")
+
+CatalogApplicability = Literal["CATALOG_APPLICABLE", "CATALOG_NOT_APPLICABLE"]
+ReconciliationStatus = Literal["RECONCILED", "DISCREPANCY", "INSUFFICIENT_DATA"]
+
+
+class DocumentProfile(BaseModel):
+    """High-level metadata profile for any uploaded bill, invoice, receipt, or spreadsheet."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    filename: str
+    file_format: str
+    document_type: str
+    source_modality: str
+    parser_stage: str
+    parse_status: str
+    warnings: list[str] = Field(default_factory=list)
+    sheet_names: list[str] = Field(default_factory=list)
+    page_count: int | None = None
+    row_count: int = 0
+    currency: str = "INR"
+    vendor_name: str | None = None
+    date_min: str | None = None
+    date_max: str | None = None
+    catalog_applicability: CatalogApplicability
+
+
+class SpendRollupEntry(BaseModel):
+    """Deterministic spend rollup bucket for a vendor, brand, category, or line item."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str
+    line_count: int
+    total_spend: Decimal
+    avg_spend: Decimal
+    share_pct: Decimal
+
+
+class ReconciliationSummary(BaseModel):
+    """Deterministic subtotal, tax, discount, and grand-total reconciliation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    currency: str = "INR"
+    computed_line_sum: Decimal
+    reported_subtotal: Decimal | None = None
+    reported_tax: Decimal | None = None
+    reported_discount: Decimal | None = None
+    reported_grand_total: Decimal | None = None
+    expected_grand_total: Decimal | None = None
+    reconciliation_diff: Decimal | None = None
+    status: ReconciliationStatus
+
+
+class NumericColumnStat(BaseModel):
+    """Exact Decimal descriptive statistics for a numeric column."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    column: str
+    unit: Literal["currency", "ratio", "pct", "count"] = "currency"
+    count: int
+    sum: Decimal
+    min: Decimal
+    median: Decimal
+    mean: Decimal
+    max: Decimal
+
+
+class UniversalAnalytics(BaseModel):
+    """Combined document-agnostic analytics generated for every upload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    profile: DocumentProfile
+    spend_by_vendor: list[SpendRollupEntry] = Field(default_factory=list)
+    spend_by_category: list[SpendRollupEntry] = Field(default_factory=list)
+    top_line_items: list[SpendRollupEntry] = Field(default_factory=list)
+    reconciliation: ReconciliationSummary
+    numeric_stats: list[NumericColumnStat] = Field(default_factory=list)
+    summary_rollups: list[NumericColumnStat] = Field(default_factory=list)
+    quality_flags: list[str] = Field(default_factory=list)
+
+
+def _round_money(value: Decimal) -> Decimal:
+    return value.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+
+def _round_four(value: Decimal) -> Decimal:
+    return value.quantize(RATIO_QUANT, rounding=ROUND_HALF_UP)
+
+
+def _as_dict(obj: Any) -> dict[str, Any]:
+    if obj is None:
+        return {}
+    if isinstance(obj, Mapping):
+        return dict(obj)
+    if hasattr(obj, "model_dump"):
+        return obj.model_dump(mode="python")
+    return {}
+
+
+def _infer_numeric_unit(column: str, values: Sequence[Decimal]) -> Literal["currency", "ratio", "pct", "count"]:
+    col_l = column.lower()
+    if any(tok in col_l for tok in ("margin", "discount_pct", "tax_rate", "rate_pct", "percent", "pct", "%", "ratio", "share")):
+        if values and all(Decimal("0") <= v <= Decimal("1") for v in values) and (
+            "ratio" in col_l or any(Decimal("0") < v < Decimal("1") for v in values)
+        ):
+            return "ratio"
+        return "pct"
+    if any(tok in col_l for tok in ("qty", "quantity", "count", "units", "pack", "serial", "row", "line", "nos", "hours")):
+        return "count"
+    return "currency"
+
+
+def compute_decimal_stats(column: str, values: Sequence[Decimal]) -> NumericColumnStat:
+    """Compute exact Decimal count, sum, min, median, mean, and max with explicit unit tagging."""
+    ordered = sorted(values)
+    count = len(ordered)
+    total = sum(ordered, Decimal("0"))
+    mean = total / Decimal(count)
+    mid = count // 2
+    if count % 2 == 1:
+        median = ordered[mid]
+    else:
+        median = (ordered[mid - 1] + ordered[mid]) / Decimal("2")
+
+    unit = _infer_numeric_unit(column, ordered)
+    quant = _round_four if unit == "ratio" else _round_money
+    return NumericColumnStat(
+        column=column,
+        unit=unit,
+        count=count,
+        sum=quant(total),
+        min=quant(ordered[0]),
+        median=quant(median),
+        mean=quant(mean),
+        max=quant(ordered[-1]),
+    )
+
+
+def _build_rollup(buckets: dict[str, list[Decimal]], grand_sum: Decimal) -> list[SpendRollupEntry]:
+    entries: list[SpendRollupEntry] = []
+    for label, amounts in buckets.items():
+        total = _round_money(sum(amounts, Decimal("0")))
+        avg = _round_money(total / Decimal(len(amounts)))
+        share = (
+            _round_money((total / grand_sum) * Decimal("100"))
+            if grand_sum > Decimal("0")
+            else Decimal("0.00")
+        )
+        entries.append(
+            SpendRollupEntry(
+                label=label,
+                line_count=len(amounts),
+                total_spend=total,
+                avg_spend=avg,
+                share_pct=share,
+            )
+        )
+    entries.sort(key=lambda e: (-e.total_spend, e.label.lower()))
+    return entries
+
+
+def _determine_catalog_applicability(
+    doc: ParsedDocument,
+    processed_items: Sequence[Any],
+) -> CatalogApplicability:
+    if doc.document_type in {"catalog_invoice", "order_summary"} or doc.is_catalog_like:
+        return "CATALOG_APPLICABLE"
+    for raw_item in processed_items:
+        item = _as_dict(raw_item)
+        resolution = _as_dict(item.get("resolution"))
+        if resolution.get("decision") == "MATCH":
+            return "CATALOG_APPLICABLE"
+    return "CATALOG_NOT_APPLICABLE"
+
+
+def _build_reconciliation(doc: ParsedDocument, computed_line_sum: Decimal) -> ReconciliationSummary:
+    totals = doc.summary_totals
+    sub = _round_money(totals.subtotal) if totals.subtotal is not None else None
+    tax = _round_money(totals.tax_amount) if totals.tax_amount is not None else None
+    disc = _round_money(totals.discount_amount) if totals.discount_amount is not None else None
+    grand = _round_money(totals.grand_total) if totals.grand_total is not None else None
+
+    expected_grand: Decimal | None = None
+    diff: Decimal | None = None
+    status: ReconciliationStatus = "INSUFFICIENT_DATA"
+
+    base_sub = sub if sub is not None else (computed_line_sum if computed_line_sum > Decimal("0") else None)
+    if base_sub is not None and (tax is not None or disc is not None or grand is not None):
+        expected_grand = _round_money(
+            base_sub + (tax or Decimal("0.00")) - (disc or Decimal("0.00"))
+        )
+
+    if grand is not None and expected_grand is not None:
+        diff = _round_money(grand - expected_grand)
+        status = "RECONCILED" if abs(diff) <= RECONCILIATION_TOLERANCE else "DISCREPANCY"
+    elif sub is not None and computed_line_sum > Decimal("0"):
+        diff = _round_money(sub - computed_line_sum)
+        status = "RECONCILED" if abs(diff) <= RECONCILIATION_TOLERANCE else "DISCREPANCY"
+
+    return ReconciliationSummary(
+        currency=doc.currency,
+        computed_line_sum=_round_money(computed_line_sum),
+        reported_subtotal=sub,
+        reported_tax=tax,
+        reported_discount=disc,
+        reported_grand_total=grand,
+        expected_grand_total=expected_grand,
+        reconciliation_diff=diff,
+        status=status,
+    )
+
+
+def build_document_analytics(
+    doc: ParsedDocument,
+    processed_items: Sequence[Any] = (),
+) -> UniversalAnalytics:
+    """Build deterministic universal analytics for any parsed document."""
+    catalog_applicability = _determine_catalog_applicability(doc, processed_items)
+    dates = sorted(d for d in doc.date_values if d)
+    if doc.summary_totals.invoice_date and doc.summary_totals.invoice_date not in dates:
+        dates.append(doc.summary_totals.invoice_date)
+        dates.sort()
+
+    profile = DocumentProfile(
+        filename=doc.filename,
+        file_format=doc.file_format,
+        document_type=doc.document_type,
+        source_modality=doc.source_modality,
+        parser_stage=doc.parser_stage,
+        parse_status=doc.parse_status,
+        warnings=list(doc.warnings),
+        sheet_names=list(doc.sheet_names),
+        page_count=doc.page_count,
+        row_count=len(doc.products) if doc.products else len(doc.raw_rows),
+        currency=doc.currency,
+        vendor_name=doc.vendor_name,
+        date_min=dates[0] if dates else None,
+        date_max=dates[-1] if dates else None,
+        catalog_applicability=catalog_applicability,
+    )
+
+    vendor_buckets: dict[str, list[Decimal]] = {}
+    category_buckets: dict[str, list[Decimal]] = {}
+    line_buckets: dict[str, list[Decimal]] = {}
+    computed_line_sum = Decimal("0.00")
+
+    if doc.raw_rows:
+        for row in doc.raw_rows:
+            amount = Decimal(str(row.get("line_total") or row.get("unit_cost") or "0"))
+            vendor = str(row.get("brand") or doc.vendor_name or "Unknown").strip() or "Unknown"
+            category = str(row.get("category") or "Uncategorized").strip() or "Uncategorized"
+            item_name = str(row.get("product_name") or vendor).strip() or vendor
+            vendor_buckets.setdefault(vendor, []).append(amount)
+            category_buckets.setdefault(category, []).append(amount)
+            line_buckets.setdefault(item_name, []).append(amount)
+            computed_line_sum += amount
+    else:
+        for prod in doc.products:
+            amount = Decimal(str(prod.unit_cost))
+            vendor = prod.brand or doc.vendor_name or "Unknown"
+            vendor_buckets.setdefault(vendor, []).append(amount)
+            category_buckets.setdefault("Uncategorized", []).append(amount)
+            line_buckets.setdefault(prod.product_name, []).append(amount)
+            computed_line_sum += amount
+
+    reconciliation = _build_reconciliation(doc, computed_line_sum)
+
+    numeric_stats: list[NumericColumnStat] = []
+    if doc.numeric_columns:
+        for col_name, vals in doc.numeric_columns.items():
+            if vals:
+                numeric_stats.append(compute_decimal_stats(col_name, vals))
+    elif doc.products:
+        numeric_stats.append(
+            compute_decimal_stats("unit_cost", [p.unit_cost for p in doc.products])
+        )
+        numeric_stats.append(
+            compute_decimal_stats("pack_quantity", [Decimal(p.pack_quantity) for p in doc.products])
+        )
+        mrps = [p.mrp for p in doc.products if p.mrp is not None]
+        if mrps:
+            numeric_stats.append(compute_decimal_stats("mrp", mrps))
+
+    summary_rollups: list[NumericColumnStat] = []
+    for col_name, vals in doc.summary_numeric_columns.items():
+        if vals:
+            summary_rollups.append(compute_decimal_stats(col_name, vals))
+
+    quality_flags: list[str] = []
+    if doc.parse_status == "PARTIAL_PARSE":
+        quality_flags.append("partial_parse")
+    if reconciliation.status == "DISCREPANCY":
+        quality_flags.append("reconciliation_discrepancy")
+    if doc.products and all(p.mrp is None for p in doc.products):
+        quality_flags.append("all_mrp_missing")
+    if not dates:
+        quality_flags.append("missing_dates")
+    if doc.products and any(not p.variant_or_shade for p in doc.products):
+        quality_flags.append("missing_variants")
+
+    return UniversalAnalytics(
+        profile=profile,
+        spend_by_vendor=_build_rollup(vendor_buckets, computed_line_sum),
+        spend_by_category=_build_rollup(category_buckets, computed_line_sum),
+        top_line_items=_build_rollup(line_buckets, computed_line_sum)[:10],
+        reconciliation=reconciliation,
+        numeric_stats=numeric_stats,
+        summary_rollups=summary_rollups,
+        quality_flags=quality_flags,
+    )
+
+
+__all__ = [
+    "CatalogApplicability",
+    "DocumentProfile",
+    "NumericColumnStat",
+    "RECONCILIATION_TOLERANCE",
+    "ReconciliationStatus",
+    "ReconciliationSummary",
+    "SpendRollupEntry",
+    "UniversalAnalytics",
+    "build_document_analytics",
+    "compute_decimal_stats",
+]
