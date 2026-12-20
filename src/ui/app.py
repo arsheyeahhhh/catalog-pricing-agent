@@ -257,8 +257,33 @@ def main() -> None:
             col4.metric("Queued (This Batch)", result.get("review_queued_count", 0))
 
             analytics = result.get("analytics") or {}
+            analysis_mode = result.get("analysis_mode") or (analytics.get("profile") or {}).get(
+                "analysis_mode", "invoice_reconciliation"
+            )
+            has_time_axis = bool(
+                result.get("has_time_axis")
+                if "has_time_axis" in result
+                else (analytics.get("profile") or {}).get("has_time_axis", False)
+            )
+            if not has_time_axis:
+                st.info(
+                    "**Static snapshot** — no date/time column detected; "
+                    "analytics are not time-series (no trends or forecasts)."
+                )
+
             reconciliation = analytics.get("reconciliation") or {}
-            if reconciliation:
+            if analysis_mode == "supply_chain_telemetry":
+                st.markdown("### Financial Reconciliation")
+                st.info("Not applicable (operational export)")
+                category_summary = analytics.get("category_summary") or []
+                if category_summary:
+                    st.markdown("### Category Summary (Product Type)")
+                    st.dataframe(category_summary, hide_index=True, use_container_width=True)
+                supplier_summary = analytics.get("supplier_summary") or []
+                if supplier_summary:
+                    st.markdown("### Supplier Summary")
+                    st.dataframe(supplier_summary, hide_index=True, use_container_width=True)
+            elif reconciliation:
                 st.markdown("### Financial Reconciliation")
                 r1, r2, r3 = st.columns(3)
                 r1.metric("Computed Line Sum", reconciliation.get("computed_line_sum"))
@@ -278,7 +303,7 @@ def main() -> None:
                     st.info(status_text)
 
             spend_by_vendor = analytics.get("spend_by_vendor") or []
-            if spend_by_vendor:
+            if spend_by_vendor and analysis_mode != "supply_chain_telemetry":
                 st.markdown("### Spend by Vendor / Brand")
                 chart_data: dict[str, float] = {}
                 for entry in spend_by_vendor[:12]:
@@ -593,6 +618,8 @@ def main() -> None:
             ("line_items", "Line Items CSV"),
             ("analytics_summary", "Analytics Summary CSV"),
             ("brand_summary", "Brand Summary CSV"),
+            ("category_summary", "Category Summary CSV"),
+            ("supplier_summary", "Supplier Summary CSV"),
             ("document_profile", "Document Profile CSV"),
             ("numeric_summary", "Numeric Stats CSV"),
             ("review_queue", "Review Queue CSV"),

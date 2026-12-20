@@ -20,16 +20,20 @@ from src.core.compute_telemetry import ComputeTelemetryReport, probe_compute_tel
 from src.export.analytics_export import (
     ANALYTICS_SUMMARY_COLUMNS,
     BRAND_SUMMARY_COLUMNS,
+    CATEGORY_SUMMARY_COLUMNS,
     DOCUMENT_PROFILE_COLUMNS,
     LINE_ITEMS_COLUMNS,
     NUMERIC_SUMMARY_COLUMNS,
     REVIEW_QUEUE_COLUMNS,
+    SUPPLIER_SUMMARY_COLUMNS,
     build_analytics_summary_rows,
     build_brand_summary_rows,
+    build_category_summary_rows,
     build_document_profile_rows,
     build_line_items_rows,
     build_numeric_summary_rows,
     build_review_queue_rows,
+    build_supplier_summary_rows,
     export_to_csv_bytes,
     export_to_xlsx_bytes,
 )
@@ -251,6 +255,8 @@ class InvoiceProcessResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     currency: str = "INR"
     catalog_applicability: str = "CATALOG_APPLICABLE"
+    analysis_mode: str = "invoice_reconciliation"
+    has_time_axis: bool = False
     total_items: int = Field(..., ge=0)
     matched_count: int = Field(..., ge=0)
     approved_count: int = Field(..., ge=0)
@@ -360,6 +366,7 @@ def create_app(
     )
     application.state.last_processed_items = []
     application.state.last_analytics = None
+    application.state.last_batch_id = None
 
     def _collect_all_review_entries() -> tuple[list[ReviewQueueEntry], dict[str, int], list[str]]:
         raw_items, counts, corrupted = list_review_items(
@@ -474,12 +481,21 @@ def create_app(
 
         products = parsed_doc.products
         queue_dir: Path = application.state.review_queue_dir
-        active_matcher = _get_or_init_matcher(application) if products else application.state.matcher
+        is_telemetry = parsed_doc.analysis_mode == "supply_chain_telemetry"
+        active_matcher = (
+            _get_or_init_matcher(application)
+            if (products and not is_telemetry)
+            else application.state.matcher
+        )
         batch_id = _new_batch_id()
         pre_applicability: Literal["CATALOG_APPLICABLE", "CATALOG_NOT_APPLICABLE"] = (
-            "CATALOG_APPLICABLE"
-            if parsed_doc.document_type in {"catalog_invoice", "order_summary"} or parsed_doc.is_catalog_like
-            else "CATALOG_NOT_APPLICABLE"
+            "CATALOG_NOT_APPLICABLE"
+            if is_telemetry
+            else (
+                "CATALOG_APPLICABLE"
+                if parsed_doc.document_type in {"catalog_invoice", "order_summary"} or parsed_doc.is_catalog_like
+                else "CATALOG_NOT_APPLICABLE"
+            )
         )
 
         items: list[ProcessedLineItemResponse] = []
@@ -503,8 +519,18 @@ def create_app(
                 if raw_product.catalog_applicability is not None
                 else raw_product.model_copy(update={"catalog_applicability": pre_applicability})
             )
-            assert active_matcher is not None
-            if force_llm_unverified:
+            if is_telemetry:
+                resolution = ResolutionResult(
+                    decision="NOT_APPLICABLE",
+                    confidence=0.0,
+                    best_match=None,
+                    candidates=[],
+                    review_reasons=["supply_chain_telemetry_analytics_only"],
+                )
+                pricing = None
+                final_status: WorkflowStatus = "ANALYTICS_ONLY"
+                review_path_str: str | None = None
+            elif force_llm_unverified:
                 unverified_reasons = ["llm_unverified"]
                 if parsed_doc.llm_reconciliation_diff is not None:
                     unverified_reasons.append(
@@ -521,7 +547,7 @@ def create_app(
                     review_reasons=unverified_reasons,
                 )
                 pricing = None
-                final_status: WorkflowStatus = "REVIEW_QUEUED"
+                final_status = "REVIEW_QUEUED"
                 queued_path_obj = route_to_review_queue(
                     resolution,
                     product,
@@ -531,6 +557,7 @@ def create_app(
                 )
                 review_path_str = str(queued_path_obj) if queued_path_obj is not None else None
             else:
+                assert active_matcher is not None
                 state = run_pricing_workflow(
                     product,
                     matcher=active_matcher,
@@ -595,6 +622,7 @@ def create_app(
         universal_analytics = build_document_analytics(parsed_doc, items)
         application.state.last_processed_items = items
         application.state.last_analytics = universal_analytics
+        application.state.last_batch_id = batch_id
 
         return InvoiceProcessResponse(
             filename=filename,
@@ -607,6 +635,8 @@ def create_app(
             warnings=parsed_doc.warnings,
             currency=parsed_doc.currency,
             catalog_applicability=universal_analytics.profile.catalog_applicability,
+            analysis_mode=universal_analytics.profile.analysis_mode,
+            has_time_axis=universal_analytics.profile.has_time_axis,
             total_items=len(items),
             matched_count=matched_count,
             approved_count=approved_count,
@@ -810,6 +840,8 @@ def create_app(
             "analytics_summary",
             "brand_summary",
             "entity_summary",
+            "category_summary",
+            "supplier_summary",
             "review_queue",
             "document_profile",
             "numeric_summary",
@@ -818,18 +850,27 @@ def create_app(
         queue_entries, _, _ = _collect_all_review_entries()
         processed_items = application.state.last_processed_items
         analytics = application.state.last_analytics
+        last_batch_id = application.state.last_batch_id
         catalog_applicability = (
             analytics.profile.catalog_applicability if analytics is not None else "CATALOG_APPLICABLE"
         )
 
         if scope == "analytics_summary":
-            rows = build_analytics_summary_rows(processed_items, queue_entries)
+            rows = build_analytics_summary_rows(processed_items, queue_entries, batch_id=last_batch_id)
             columns = ANALYTICS_SUMMARY_COLUMNS
             out_name = "analytics_summary.csv"
         elif scope in {"brand_summary", "entity_summary"}:
             rows = build_brand_summary_rows(processed_items)
             columns = BRAND_SUMMARY_COLUMNS
             out_name = f"{scope}.csv"
+        elif scope == "category_summary":
+            rows = build_category_summary_rows(analytics)
+            columns = CATEGORY_SUMMARY_COLUMNS
+            out_name = "category_summary.csv"
+        elif scope == "supplier_summary":
+            rows = build_supplier_summary_rows(analytics)
+            columns = SUPPLIER_SUMMARY_COLUMNS
+            out_name = "supplier_summary.csv"
         elif scope == "review_queue":
             rows = build_review_queue_rows(
                 queue_entries,
@@ -864,6 +905,7 @@ def create_app(
             application.state.last_processed_items,
             queue_entries,
             universal_analytics=application.state.last_analytics,
+            batch_id=application.state.last_batch_id,
         )
         return Response(
             content=xlsx_bytes,
@@ -878,6 +920,7 @@ def create_app(
             payload.items,
             queue_entries,
             universal_analytics=payload.analytics,
+            batch_id=payload.batch_id or application.state.last_batch_id,
         )
         return Response(
             content=xlsx_bytes,

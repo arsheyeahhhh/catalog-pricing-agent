@@ -19,6 +19,7 @@ NO_MRP_MARGIN_LABEL = "N/A (no MRP in source)"
 
 LINE_ITEMS_COLUMNS: list[str] = [
     "sku_id",
+    "best_candidate_sku",
     "brand",
     "product_name",
     "raw_product_name",
@@ -60,6 +61,18 @@ BRAND_SUMMARY_COLUMNS: list[str] = [
     "queued_count",
     "top_review_reason",
 ]
+
+CATEGORY_SUMMARY_COLUMNS: list[str] = [
+    "group_key",
+    "sku_count",
+    "revenue_sum",
+    "costs_sum",
+    "units_sold_sum",
+    "stock_sum",
+    "avg_defect_rate",
+]
+
+SUPPLIER_SUMMARY_COLUMNS: list[str] = list(CATEGORY_SUMMARY_COLUMNS)
 
 DOCUMENT_PROFILE_COLUMNS: list[str] = ["field", "value"]
 
@@ -120,6 +133,10 @@ _TWO_DP_COLUMNS = {
     "mrp",
     "total_unit_cost",
     "avg_unit_cost",
+    "revenue_sum",
+    "costs_sum",
+    "units_sold_sum",
+    "stock_sum",
     "sum",
     "min",
     "median",
@@ -133,6 +150,7 @@ _FOUR_DP_COLUMNS = {
     "resolution_confidence",
     "confidence",
     "avg_confidence",
+    "avg_defect_rate",
 }
 _FOUR_DP_SUMMARY_METRICS = {"avg_resolution_confidence"}
 
@@ -204,9 +222,13 @@ def build_line_items_rows(processed_items: Sequence[Any]) -> list[dict[str, Any]
         mrp_missing = effective_mrp is None and product_mrp is None
 
         identifiers = _as_dict(product.get("source_identifiers"))
+        decision = resolution.get("decision")
+        matched_sku_id = pricing.get("sku_id") or best_match.get("sku_id") if decision == "MATCH" else None
+        candidate_sku_id = best_match.get("sku_id") if decision == "NEEDS_REVIEW" else None
         rows.append(
             {
-                "sku_id": pricing.get("sku_id") or best_match.get("sku_id"),
+                "sku_id": matched_sku_id,
+                "best_candidate_sku": candidate_sku_id,
                 "brand": product.get("brand"),
                 "product_name": product.get("product_name"),
                 "raw_product_name": product.get("raw_product_name") or product.get("product_name"),
@@ -325,7 +347,7 @@ def build_review_queue_rows(
                     )
                 ),
                 "confidence": _to_decimal(resolution.get("confidence")),
-                "best_candidate_sku": best_match.get("sku_id"),
+                "best_candidate_sku": best_match.get("sku_id") if resolution.get("decision") == "NEEDS_REVIEW" else None,
                 "unit_cost": _to_decimal(product.get("unit_cost")),
                 "mrp": _to_decimal(product.get("mrp")),
                 "review_reasons": ";".join(str(r) for r in reasons),
@@ -421,6 +443,8 @@ def build_document_profile_rows(universal_analytics: Any) -> list[dict[str, Any]
         {"field": "parser_stage", "value": profile.get("parser_stage")},
         {"field": "parse_status", "value": profile.get("parse_status")},
         {"field": "catalog_applicability", "value": profile.get("catalog_applicability")},
+        {"field": "analysis_mode", "value": profile.get("analysis_mode", "invoice_reconciliation")},
+        {"field": "has_time_axis", "value": bool(profile.get("has_time_axis", False))},
         {"field": "currency", "value": profile.get("currency")},
         {"field": "vendor_name", "value": profile.get("vendor_name")},
         {"field": "sheet_names", "value": ";".join(str(s) for s in (profile.get("sheet_names") or []))},
@@ -489,9 +513,43 @@ def build_sheet_rollup_rows(universal_analytics: Any) -> list[dict[str, Any]]:
     return rows
 
 
+def _build_operational_summary_rows(universal_analytics: Any, field_name: str) -> list[dict[str, Any]]:
+    if universal_analytics is None:
+        return []
+    data = _as_dict(universal_analytics)
+    entries = data.get(field_name) or []
+    rows: list[dict[str, Any]] = []
+    for raw in entries:
+        entry = _as_dict(raw)
+        rows.append(
+            {
+                "group_key": entry.get("group_key"),
+                "sku_count": int(entry.get("sku_count") or 0),
+                "revenue_sum": _to_decimal(entry.get("revenue_sum")),
+                "costs_sum": _to_decimal(entry.get("costs_sum")),
+                "units_sold_sum": _to_decimal(entry.get("units_sold_sum")),
+                "stock_sum": _to_decimal(entry.get("stock_sum")),
+                "avg_defect_rate": _to_decimal(entry.get("avg_defect_rate")),
+            }
+        )
+    return rows
+
+
+def build_category_summary_rows(universal_analytics: Any) -> list[dict[str, Any]]:
+    """Flatten operational category_summary rows grouped by Product type."""
+    return _build_operational_summary_rows(universal_analytics, "category_summary")
+
+
+def build_supplier_summary_rows(universal_analytics: Any) -> list[dict[str, Any]]:
+    """Flatten operational supplier_summary rows grouped by Supplier name."""
+    return _build_operational_summary_rows(universal_analytics, "supplier_summary")
+
+
 def build_analytics_summary_rows(
     processed_items: Sequence[Any],
     review_queue_items: Sequence[Any],
+    *,
+    batch_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Compute deterministic Decimal KPIs across processed lines and pending review queue."""
     line_rows = build_line_items_rows(processed_items)
@@ -502,10 +560,20 @@ def build_analytics_summary_rows(
     approved_count = sum(1 for row in line_rows if row["final_status"] == "APPROVED")
     anomaly_flagged_count = sum(1 for row in line_rows if row["final_status"] == "ANOMALY_FLAGGED")
     review_queued_count = sum(1 for row in line_rows if row["final_status"] == "REVIEW_QUEUED")
-    pending_review_queue_count = sum(
-        1 for row in dedup_queue_rows if str(row.get("status") or "pending").lower() == "pending"
+    pending_entries = [
+        row for row in dedup_queue_rows if str(row.get("status") or "pending").lower() == "pending"
+    ]
+    cumulative_pending_count = len(pending_entries)
+    if batch_id:
+        pending_count = sum(1 for row in pending_entries if str(row.get("batch_id") or "") == batch_id)
+    else:
+        pending_count = review_queued_count
+    pending_review_queue_count = cumulative_pending_count
+    unmatched_catalog_gap_count = sum(
+        1
+        for row in line_rows
+        if row["resolution_decision"] == "NEW_SKU" and row["final_status"] != "ANALYTICS_ONLY"
     )
-    unmatched_catalog_gap_count = sum(1 for row in line_rows if row["resolution_decision"] == "NEW_SKU")
 
     effective_costs = [row["effective_unit_cost"] for row in line_rows if row["effective_unit_cost"] is not None]
     queued_costs = [
@@ -551,6 +619,8 @@ def build_analytics_summary_rows(
         {"metric": "anomaly_flagged_count", "value": anomaly_flagged_count},
         {"metric": "review_queued_count", "value": review_queued_count},
         {"metric": "unmatched_catalog_gap_count", "value": unmatched_catalog_gap_count},
+        {"metric": "pending_count", "value": pending_count},
+        {"metric": "cumulative_pending_count", "value": cumulative_pending_count},
         {"metric": "pending_review_queue_count", "value": pending_review_queue_count},
         {"metric": "total_effective_unit_cost", "value": total_effective_cost},
         {"metric": "total_queued_unit_cost", "value": total_queued_cost},
@@ -613,13 +683,16 @@ def export_to_xlsx_bytes(
     review_queue_items: Sequence[Any],
     *,
     universal_analytics: Any = None,
+    batch_id: str | None = None,
 ) -> bytes:
-    """Build a 4-sheet Excel workbook (6 sheets when universal_analytics is supplied)."""
+    """Build Excel workbook (telemetry mode omits brand_summary and adds supplier/category summaries)."""
     workbook = Workbook()
     catalog_applicability = "CATALOG_APPLICABLE"
+    analysis_mode = "invoice_reconciliation"
     if universal_analytics is not None:
         profile = _as_dict(_as_dict(universal_analytics).get("profile"))
         catalog_applicability = str(profile.get("catalog_applicability") or "CATALOG_APPLICABLE")
+        analysis_mode = str(profile.get("analysis_mode") or "invoice_reconciliation")
 
     line_ws = workbook.active
     line_ws.title = "line_items"
@@ -629,11 +702,25 @@ def export_to_xlsx_bytes(
     _write_sheet(
         summary_ws,
         ANALYTICS_SUMMARY_COLUMNS,
-        build_analytics_summary_rows(processed_items, review_queue_items),
+        build_analytics_summary_rows(processed_items, review_queue_items, batch_id=batch_id),
     )
 
-    brand_ws = workbook.create_sheet(title="brand_summary")
-    _write_sheet(brand_ws, BRAND_SUMMARY_COLUMNS, build_brand_summary_rows(processed_items))
+    if analysis_mode == "supply_chain_telemetry":
+        supplier_ws = workbook.create_sheet(title="supplier_summary")
+        _write_sheet(
+            supplier_ws,
+            SUPPLIER_SUMMARY_COLUMNS,
+            build_supplier_summary_rows(universal_analytics),
+        )
+        category_ws = workbook.create_sheet(title="category_summary")
+        _write_sheet(
+            category_ws,
+            CATEGORY_SUMMARY_COLUMNS,
+            build_category_summary_rows(universal_analytics),
+        )
+    else:
+        brand_ws = workbook.create_sheet(title="brand_summary")
+        _write_sheet(brand_ws, BRAND_SUMMARY_COLUMNS, build_brand_summary_rows(processed_items))
 
     queue_ws = workbook.create_sheet(title="review_queue")
     _write_sheet(
@@ -668,19 +755,23 @@ def export_to_xlsx_bytes(
 __all__ = [
     "ANALYTICS_SUMMARY_COLUMNS",
     "BRAND_SUMMARY_COLUMNS",
+    "CATEGORY_SUMMARY_COLUMNS",
     "DOCUMENT_PROFILE_COLUMNS",
     "LINE_ITEMS_COLUMNS",
     "NO_MRP_MARGIN_LABEL",
     "NUMERIC_SUMMARY_COLUMNS",
     "REVIEW_QUEUE_COLUMNS",
+    "SUPPLIER_SUMMARY_COLUMNS",
     "build_analytics_summary_rows",
     "build_brand_summary_rows",
+    "build_category_summary_rows",
     "build_document_profile_rows",
     "build_entity_summary_rows",
     "build_line_items_rows",
     "build_numeric_summary_rows",
     "build_review_queue_rows",
     "build_sheet_rollup_rows",
+    "build_supplier_summary_rows",
     "export_to_csv_bytes",
     "export_to_xlsx_bytes",
 ]

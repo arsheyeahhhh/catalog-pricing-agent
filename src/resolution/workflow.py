@@ -18,7 +18,7 @@ from src.resolution.matcher import (
     route_to_review_queue,
 )
 
-WorkflowStatus = Literal["APPROVED", "ANOMALY_FLAGGED", "REVIEW_QUEUED"]
+WorkflowStatus = Literal["APPROVED", "ANOMALY_FLAGGED", "REVIEW_QUEUED", "ANALYTICS_ONLY"]
 
 
 class AgentWorkflowState(TypedDict):

@@ -75,6 +75,212 @@ def is_summary_sheet(sheet_name: str) -> bool:
     return bool(_SUMMARY_SHEET_NAME_RE.search(str(sheet_name or "").strip()))
 
 
+# ---------------------------------------------------------------------------
+# Supply-chain / operational telemetry schema detection & row parsing
+# ---------------------------------------------------------------------------
+_SUPPLY_CHAIN_OPERATIONAL_HEADERS = {
+    "product_type",
+    "sku",
+    "supplier_name",
+    "number_of_products_sold",
+    "revenue_generated",
+    "stock_levels",
+    "lead_times",
+    "lead_time",
+    "defect_rates",
+    "costs",
+    "availability",
+    "production_volumes",
+    "manufacturing_costs",
+    "manufacturing_lead_time",
+    "shipping_costs",
+    "shipping_times",
+    "order_quantities",
+}
+_INVOICE_RECONCILIATION_HEADER_TOKENS = (
+    "grand_total",
+    "subtotal",
+    "sub_total",
+    "invoice",
+    "mrp",
+    "tax",
+    "gst",
+    "vat",
+    "net_amount",
+    "amount_due",
+    "total_due",
+)
+_SC_TYPE_COLS = ("product_type", "product_category", "category")
+_SC_SKU_COLS = ("sku", "sku_id", "sku_code", "product_id")
+_SC_SUPPLIER_COLS = ("supplier_name", "supplier", "vendor_name", "vendor")
+_SC_PRICE_COLS = ("price", "unit_price", "unit_cost")
+_SC_REVENUE_COLS = ("revenue_generated", "revenue")
+_SC_COSTS_COLS = ("costs", "total_costs", "total_cost")
+_SC_UNITS_SOLD_COLS = ("number_of_products_sold", "units_sold", "quantity_sold")
+_SC_STOCK_COLS = ("stock_levels", "stock_level", "stock")
+_SC_DEFECT_COLS = ("defect_rates", "defect_rate")
+_SC_DATE_TOKENS = ("date", "timestamp", "period", "month", "week", "year")
+
+
+def detect_supply_chain_schema(headers: list[str]) -> bool:
+    """Return True for operational/supply-chain exports lacking invoice reconciliation columns."""
+    normalized = {_normalize_header(h) for h in headers if str(h or "").strip()}
+    operational_hits = len(normalized & _SUPPLY_CHAIN_OPERATIONAL_HEADERS)
+    if operational_hits < 4:
+        return False
+    for norm in normalized:
+        if any(tok in norm for tok in _INVOICE_RECONCILIATION_HEADER_TOKENS):
+            return False
+    return True
+
+
+def _first_header(norm_to_header: dict[str, str], candidates: tuple[str, ...]) -> str | None:
+    for cand in candidates:
+        if cand in norm_to_header:
+            return norm_to_header[cand]
+    return None
+
+
+def _parse_supply_chain_rows(
+    *,
+    headers: list[str],
+    data_rows: list[list[Any]],
+    source_modality: str,
+    sheet_name: str | None = None,
+) -> tuple[list[NormalizedProduct], list[dict[str, Any]], dict[str, list[Decimal]], list[str], list[str]]:
+    """Parse operational telemetry rows without catalog/SKU reconciliation semantics."""
+    norm_to_header: dict[str, str] = {}
+    for hdr in headers:
+        norm = _normalize_header(hdr)
+        if norm and norm not in norm_to_header:
+            norm_to_header[norm] = hdr
+
+    type_col = _first_header(norm_to_header, _SC_TYPE_COLS)
+    sku_col = _first_header(norm_to_header, _SC_SKU_COLS)
+    supplier_col = _first_header(norm_to_header, _SC_SUPPLIER_COLS)
+    price_col = _first_header(norm_to_header, _SC_PRICE_COLS)
+    revenue_col = _first_header(norm_to_header, _SC_REVENUE_COLS)
+    costs_col = _first_header(norm_to_header, _SC_COSTS_COLS)
+    units_col = _first_header(norm_to_header, _SC_UNITS_SOLD_COLS)
+    stock_col = _first_header(norm_to_header, _SC_STOCK_COLS)
+    defect_col = _first_header(norm_to_header, _SC_DEFECT_COLS)
+    date_cols = [
+        hdr
+        for norm, hdr in norm_to_header.items()
+        if any(tok in norm.split("_") for tok in _SC_DATE_TOKENS)
+    ]
+
+    products: list[NormalizedProduct] = []
+    raw_rows: list[dict[str, Any]] = []
+    numeric_columns: dict[str, list[Decimal]] = {}
+    dates: list[str] = []
+    warnings: list[str] = []
+    non_item_skipped = 0
+    missing_label_skipped = 0
+    unpriced_skipped = 0
+
+    for row_num, raw_vals in enumerate(data_rows, start=1):
+        if _is_separator_row(raw_vals):
+            continue
+        padded = list(raw_vals) + [None] * max(0, len(headers) - len(raw_vals))
+        row_map = {headers[i]: padded[i] for i in range(len(headers)) if headers[i]}
+
+        product_type = str(row_map.get(type_col) or "").strip() if type_col else ""
+        sku_code = str(row_map.get(sku_col) or "").strip() if sku_col else ""
+        supplier = str(row_map.get(supplier_col) or "").strip() if supplier_col else ""
+
+        if _is_non_item_row(product_type, sku_code) or _is_non_item_row(supplier, ""):
+            non_item_skipped += 1
+            continue
+        if not product_type and not sku_code:
+            missing_label_skipped += 1
+            continue
+
+        price = parse_decimal_cell(row_map.get(price_col)) if price_col else None
+        if price is None or price < Decimal("0"):
+            unpriced_skipped += 1
+            continue
+
+        revenue = parse_decimal_cell(row_map.get(revenue_col)) if revenue_col else None
+        costs = parse_decimal_cell(row_map.get(costs_col)) if costs_col else None
+        units_sold = parse_decimal_cell(row_map.get(units_col)) if units_col else None
+        stock = parse_decimal_cell(row_map.get(stock_col)) if stock_col else None
+        defect_rate = parse_decimal_cell(row_map.get(defect_col)) if defect_col else None
+
+        row_date: str | None = None
+        for dcol in date_cols:
+            row_date = normalize_date_value(row_map.get(dcol))
+            if row_date:
+                dates.append(row_date)
+                break
+
+        label = " ".join(part for part in (product_type, sku_code) if part).strip()
+        identifiers: dict[str, str] = {"source_row_index": str(row_num)}
+        if sku_code:
+            identifiers["source_sku_code"] = sku_code
+        if product_type:
+            identifiers["product_type"] = product_type
+        if supplier:
+            identifiers["supplier_name"] = supplier
+
+        product = NormalizedProduct(
+            brand=supplier or "Unknown",
+            product_name=label,
+            variant_or_shade=None,
+            net_weight_value=Decimal("1"),
+            net_weight_unit="pcs",
+            pack_quantity=1,
+            unit_cost=price.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP),
+            mrp=None,
+            extraction_confidence=0.90,
+            source_modality=source_modality,  # type: ignore[arg-type]
+            raw_product_name=label,
+            display_name=label,
+            source_identifiers=identifiers,
+            catalog_applicability="CATALOG_NOT_APPLICABLE",
+        )
+        products.append(product)
+
+        for col_name in headers:
+            if not col_name or _is_serial_index_header(col_name) or _is_reference_id_header(col_name):
+                continue
+            dec = parse_decimal_cell(row_map.get(col_name))
+            if dec is not None:
+                numeric_columns.setdefault(col_name, []).append(dec)
+
+        line_total = revenue if revenue is not None else product.unit_cost
+        raw_rows.append(
+            {
+                "sheet": sheet_name,
+                "brand": product.brand,
+                "product_name": label,
+                "category": product_type or "Uncategorized",
+                "supplier_name": supplier or "Unknown",
+                "source_sku_code": sku_code or None,
+                "date": row_date,
+                "quantity": 1,
+                "unit_cost": product.unit_cost,
+                "line_total": line_total.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP),
+                "mrp": None,
+                "tax": None,
+                "discount": None,
+                "revenue": revenue,
+                "costs": costs,
+                "units_sold": units_sold,
+                "stock": stock,
+                "defect_rate": defect_rate,
+            }
+        )
+
+    if non_item_skipped:
+        warnings.append(f"Skipped {non_item_skipped} non-item/summary row(s).")
+    if missing_label_skipped:
+        warnings.append(f"Skipped {missing_label_skipped} row(s) missing product type/SKU.")
+    if unpriced_skipped:
+        warnings.append(f"Skipped {unpriced_skipped} row(s) without a valid Price.")
+    return products, raw_rows, numeric_columns, dates, warnings
+
+
 def _is_separator_row(raw_vals: list[Any]) -> bool:
     non_empty = [str(v).strip() for v in raw_vals if v is not None and str(v).strip() != ""]
     if not non_empty:
@@ -748,6 +954,8 @@ def parse_spreadsheet_document(filename: str, data: bytes) -> ParsedDocument:
     default_brand = re.sub(r"[_-]+", " ", Path(filename).stem).strip() or "Unknown"
 
     has_non_summary_sheet = any(not is_summary_sheet(name) for name in sheet_names)
+    telemetry_sheet_count = 0
+    invoice_sheet_count = 0
 
     for sheet_name, rows in sheets_data:
         non_empty_rows = [r for r in rows if not _is_separator_row(r)]
@@ -773,6 +981,24 @@ def parse_spreadsheet_document(filename: str, data: bytes) -> ParsedDocument:
             )
             continue
 
+        if detect_supply_chain_schema(headers):
+            telemetry_sheet_count += 1
+            sc_prods, sc_rows, sc_num, sc_dates, sc_warns = _parse_supply_chain_rows(
+                headers=headers,
+                data_rows=data_rows,
+                source_modality="spreadsheet",
+                sheet_name=sheet_name,
+            )
+            all_products.extend(sc_prods)
+            all_raw_rows.extend(sc_rows)
+            for col_name, vals in sc_num.items():
+                key = col_name if len(sheets_data) == 1 else f"{sheet_name}.{col_name}"
+                all_numeric.setdefault(key, []).extend(vals)
+            all_dates.extend(sc_dates)
+            all_warnings.extend(f"[{sheet_name}] {w}" for w in sc_warns)
+            continue
+
+        invoice_sheet_count += 1
         sheet_roles = infer_column_roles(headers)
         catalog_signal_count = len(
             set(sheet_roles.keys()) & {"brand", "variant", "mrp", "size", "weight_value"}
@@ -821,21 +1047,29 @@ def parse_spreadsheet_document(filename: str, data: bytes) -> ParsedDocument:
         )
 
     parse_status = "PARTIAL_PARSE" if (all_warnings or not all_products) else "OK"
+    is_telemetry = telemetry_sheet_count > 0 and invoice_sheet_count == 0
     computed_sum = sum((r["line_total"] for r in all_raw_rows), Decimal("0.00"))
-    totals = DocumentSummaryTotals(
-        currency=currency,
-        invoice_date=min(all_dates) if all_dates else None,
-        subtotal=computed_sum if all_raw_rows else None,
-        tax_amount=total_tax.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP) if saw_tax else None,
-        discount_amount=total_discount.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP) if saw_discount else None,
-        grand_total=(
-            (computed_sum + (total_tax if saw_tax else Decimal("0")) - (total_discount if saw_discount else Decimal("0"))).quantize(
-                MONEY_QUANT, rounding=ROUND_HALF_UP
-            )
-            if all_raw_rows
-            else None
-        ),
-    )
+    if is_telemetry:
+        # Operational exports carry no invoice totals; never fabricate a subtotal/grand total.
+        totals = DocumentSummaryTotals(
+            currency=currency,
+            invoice_date=min(all_dates) if all_dates else None,
+        )
+    else:
+        totals = DocumentSummaryTotals(
+            currency=currency,
+            invoice_date=min(all_dates) if all_dates else None,
+            subtotal=computed_sum if all_raw_rows else None,
+            tax_amount=total_tax.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP) if saw_tax else None,
+            discount_amount=total_discount.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP) if saw_discount else None,
+            grand_total=(
+                (computed_sum + (total_tax if saw_tax else Decimal("0")) - (total_discount if saw_discount else Decimal("0"))).quantize(
+                    MONEY_QUANT, rounding=ROUND_HALF_UP
+                )
+                if all_raw_rows
+                else None
+            ),
+        )
 
     return ParsedDocument(
         filename=filename,
@@ -853,7 +1087,8 @@ def parse_spreadsheet_document(filename: str, data: bytes) -> ParsedDocument:
         raw_rows=all_raw_rows,
         numeric_columns=all_numeric,
         summary_numeric_columns=all_summary_numeric,
-        is_catalog_like=is_catalog_like,
+        is_catalog_like=False if is_telemetry else is_catalog_like,
+        analysis_mode="supply_chain_telemetry" if is_telemetry else "invoice_reconciliation",
     )
 
 
@@ -870,6 +1105,41 @@ def parse_csv_document(filename: str, content: str) -> ParsedDocument:
         raise InvoiceParseError("empty_csv", "CSV invoice contained no data rows.", status_code=400)
 
     default_brand = re.sub(r"[_-]+", " ", Path(filename).stem).strip() or "Unknown"
+
+    if detect_supply_chain_schema(headers):
+        sc_prods, sc_rows, sc_num, sc_dates, sc_warns = _parse_supply_chain_rows(
+            headers=headers,
+            data_rows=data_rows,
+            source_modality="csv",
+        )
+        if not sc_prods and not sc_num:
+            raise InvoiceParseError(
+                "invalid_csv",
+                "Supply-chain CSV contained no parseable operational rows.",
+                status_code=422,
+            )
+        sc_currency = detect_currency_code(content, default="INR")
+        return ParsedDocument(
+            filename=filename,
+            file_format="csv",
+            document_type="spreadsheet",
+            source_modality="csv",
+            parser_stage="spreadsheet_mapped",
+            parse_status="PARTIAL_PARSE" if (sc_warns or not sc_prods) else "OK",  # type: ignore[arg-type]
+            warnings=sc_warns,
+            currency=sc_currency,
+            date_values=sorted(set(sc_dates)),
+            summary_totals=DocumentSummaryTotals(
+                currency=sc_currency,
+                invoice_date=min(sc_dates) if sc_dates else None,
+            ),
+            products=sc_prods,
+            raw_rows=sc_rows,
+            numeric_columns=sc_num,
+            is_catalog_like=False,
+            analysis_mode="supply_chain_telemetry",
+        )
+
     (
         products,
         raw_rows,
@@ -939,6 +1209,7 @@ __all__ = [
     "SPREADSHEET_EXTENSIONS",
     "detect_currency_code",
     "detect_header_row_index",
+    "detect_supply_chain_schema",
     "infer_column_roles",
     "is_summary_sheet",
     "normalize_date_value",

@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.ingestion.models import ParsedDocument
+from src.ingestion.models import AnalysisMode, ParsedDocument
 
 MONEY_QUANT = Decimal("0.01")
 RATIO_QUANT = Decimal("0.0001")
@@ -39,6 +39,8 @@ class DocumentProfile(BaseModel):
     date_min: str | None = None
     date_max: str | None = None
     catalog_applicability: CatalogApplicability
+    analysis_mode: AnalysisMode = "invoice_reconciliation"
+    has_time_axis: bool = False
 
 
 class SpendRollupEntry(BaseModel):
@@ -75,13 +77,27 @@ class NumericColumnStat(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     column: str
-    unit: Literal["currency", "ratio", "pct", "count"] = "currency"
+    unit: Literal["currency", "ratio", "pct", "count", "units", "days"] = "currency"
     count: int
     sum: Decimal | None = None
     min: Decimal
     median: Decimal
     mean: Decimal
     max: Decimal
+
+
+class OperationalGroupSummary(BaseModel):
+    """Exact Decimal rollup for supply-chain telemetry grouped by category or supplier."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    group_key: str
+    sku_count: int
+    revenue_sum: Decimal = Decimal("0.00")
+    costs_sum: Decimal = Decimal("0.00")
+    units_sold_sum: Decimal = Decimal("0.00")
+    stock_sum: Decimal = Decimal("0.00")
+    avg_defect_rate: Decimal | None = None
 
 
 class UniversalAnalytics(BaseModel):
@@ -93,6 +109,8 @@ class UniversalAnalytics(BaseModel):
     spend_by_vendor: list[SpendRollupEntry] = Field(default_factory=list)
     spend_by_category: list[SpendRollupEntry] = Field(default_factory=list)
     top_line_items: list[SpendRollupEntry] = Field(default_factory=list)
+    category_summary: list[OperationalGroupSummary] = Field(default_factory=list)
+    supplier_summary: list[OperationalGroupSummary] = Field(default_factory=list)
     reconciliation: ReconciliationSummary
     numeric_stats: list[NumericColumnStat] = Field(default_factory=list)
     summary_rollups: list[NumericColumnStat] = Field(default_factory=list)
@@ -186,14 +204,63 @@ def _is_identifier_column(column: str) -> bool:
     return norm.endswith(("_id", "_no", "_num", "_number", "_code")) and not norm.startswith("line_")
 
 
-def _infer_numeric_unit(column: str, values: Sequence[Decimal]) -> Literal["currency", "ratio", "pct", "count"]:
-    col_l = column.lower()
-    if any(tok in col_l for tok in ("margin", "discount_pct", "tax_rate", "rate_pct", "percent", "pct", "%", "ratio", "share")):
+def _infer_numeric_unit(
+    column: str, values: Sequence[Decimal]
+) -> Literal["currency", "ratio", "pct", "count", "units", "days"]:
+    col_l = column.rsplit(".", 1)[-1].strip().lower()
+    # 1. Explicit duration columns (days)
+    if any(
+        tok in col_l
+        for tok in ("lead time", "lead_time", "shipping time", "shipping_time", "manufacturing lead")
+    ):
+        return "days"
+    # 2. Explicit percentage / ratio / defect rate columns (sum suppressed downstream)
+    if any(
+        tok in col_l
+        for tok in (
+            "defect rate",
+            "defect_rate",
+            "margin",
+            "discount_pct",
+            "tax_rate",
+            "rate_pct",
+            "percent",
+            "pct",
+            "%",
+            "ratio",
+            "share",
+        )
+    ):
         if values and all(Decimal("0") <= v <= Decimal("1") for v in values) and (
             "ratio" in col_l or any(Decimal("0") < v < Decimal("1") for v in values)
         ):
             return "ratio"
         return "pct"
+    # 3. Operational quantity / inventory unit columns
+    if any(
+        tok in col_l
+        for tok in (
+            "availability",
+            "stock level",
+            "stock_level",
+            "order quantit",
+            "order_quantit",
+            "production volume",
+            "production_volume",
+            "products sold",
+            "products_sold",
+            "units sold",
+            "units_sold",
+        )
+    ):
+        return "units"
+    # 4. Explicit currency / monetary columns
+    if any(
+        tok in col_l
+        for tok in ("price", "revenue", "manufacturing cost", "shipping cost", "costs", "amount", "total", "mrp")
+    ):
+        return "currency"
+    # 5. General count fallback
     if any(tok in col_l for tok in ("qty", "quantity", "count", "units", "pack", "serial", "row", "line", "nos", "hours")):
         return "count"
     return "currency"
@@ -249,10 +316,73 @@ def _build_rollup(buckets: dict[str, list[Decimal]], grand_sum: Decimal) -> list
     return entries
 
 
+def _build_operational_group_summary(
+    raw_rows: Sequence[Mapping[str, Any]],
+    *,
+    key_field: str,
+) -> list[OperationalGroupSummary]:
+    buckets: dict[str, dict[str, Any]] = {}
+    for row in raw_rows:
+        label = str(row.get(key_field) or "Unknown").strip() or "Unknown"
+        bucket = buckets.setdefault(
+            label,
+            {
+                "sku_codes": set(),
+                "row_count": 0,
+                "revenue_sum": Decimal("0"),
+                "costs_sum": Decimal("0"),
+                "units_sold_sum": Decimal("0"),
+                "stock_sum": Decimal("0"),
+                "defect_rates": [],
+            },
+        )
+        bucket["row_count"] += 1
+        sku_code = row.get("source_sku_code")
+        if sku_code:
+            bucket["sku_codes"].add(str(sku_code))
+        for src_key, dst_key in (
+            ("revenue", "revenue_sum"),
+            ("costs", "costs_sum"),
+            ("units_sold", "units_sold_sum"),
+            ("stock", "stock_sum"),
+        ):
+            val = row.get(src_key)
+            if val is not None:
+                bucket[dst_key] += Decimal(str(val))
+        defect = row.get("defect_rate")
+        if defect is not None:
+            bucket["defect_rates"].append(Decimal(str(defect)))
+
+    summaries: list[OperationalGroupSummary] = []
+    for label, b in buckets.items():
+        sku_count = len(b["sku_codes"]) if b["sku_codes"] else b["row_count"]
+        defects: list[Decimal] = b["defect_rates"]
+        avg_defect = (
+            _round_four(sum(defects, Decimal("0")) / Decimal(len(defects)))
+            if defects
+            else None
+        )
+        summaries.append(
+            OperationalGroupSummary(
+                group_key=label,
+                sku_count=sku_count,
+                revenue_sum=_round_money(b["revenue_sum"]),
+                costs_sum=_round_money(b["costs_sum"]),
+                units_sold_sum=_round_money(b["units_sold_sum"]),
+                stock_sum=_round_money(b["stock_sum"]),
+                avg_defect_rate=avg_defect,
+            )
+        )
+    summaries.sort(key=lambda s: (-s.revenue_sum, s.group_key.lower()))
+    return summaries
+
+
 def _determine_catalog_applicability(
     doc: ParsedDocument,
     processed_items: Sequence[Any],
 ) -> CatalogApplicability:
+    if doc.analysis_mode == "supply_chain_telemetry":
+        return "CATALOG_NOT_APPLICABLE"
     if doc.document_type in {"catalog_invoice", "order_summary"} or doc.is_catalog_like:
         return "CATALOG_APPLICABLE"
     for raw_item in processed_items:
@@ -311,6 +441,7 @@ def build_document_analytics(
         dates.append(doc.summary_totals.invoice_date)
         dates.sort()
 
+    has_time_axis = bool(dates)
     profile = DocumentProfile(
         filename=doc.filename,
         file_format=doc.file_format,
@@ -327,6 +458,8 @@ def build_document_analytics(
         date_min=dates[0] if dates else None,
         date_max=dates[-1] if dates else None,
         catalog_applicability=catalog_applicability,
+        analysis_mode=doc.analysis_mode,
+        has_time_axis=has_time_axis,
     )
 
     vendor_buckets: dict[str, list[Decimal]] = {}
@@ -385,14 +518,29 @@ def build_document_analytics(
         quality_flags.append("all_mrp_missing")
     if not dates:
         quality_flags.append("missing_dates")
+        quality_flags.append("non_time_series")
     if doc.products and any(not p.variant_or_shade for p in doc.products):
         quality_flags.append("missing_variants")
+
+    is_telemetry = doc.analysis_mode == "supply_chain_telemetry"
+    category_summary = (
+        _build_operational_group_summary(doc.raw_rows, key_field="category")
+        if is_telemetry
+        else []
+    )
+    supplier_summary = (
+        _build_operational_group_summary(doc.raw_rows, key_field="supplier_name")
+        if is_telemetry
+        else []
+    )
 
     return UniversalAnalytics(
         profile=profile,
         spend_by_vendor=_build_rollup(vendor_buckets, computed_line_sum),
         spend_by_category=_build_rollup(category_buckets, computed_line_sum),
         top_line_items=_build_rollup(line_buckets, computed_line_sum)[:10],
+        category_summary=category_summary,
+        supplier_summary=supplier_summary,
         reconciliation=reconciliation,
         numeric_stats=numeric_stats,
         summary_rollups=summary_rollups,
@@ -404,6 +552,7 @@ __all__ = [
     "CatalogApplicability",
     "DocumentProfile",
     "NumericColumnStat",
+    "OperationalGroupSummary",
     "RECONCILIATION_TOLERANCE",
     "ReconciliationStatus",
     "ReconciliationSummary",

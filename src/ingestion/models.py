@@ -24,6 +24,7 @@ ParserStage = Literal[
     "llm_fallback",
 ]
 ParseStatus = Literal["OK", "PARTIAL_PARSE"]
+AnalysisMode = Literal["invoice_reconciliation", "supply_chain_telemetry"]
 
 
 class DocumentSummaryTotals(BaseModel):
@@ -68,11 +69,13 @@ class ParsedDocument(BaseModel):
     numeric_columns: dict[str, list[Decimal]] = Field(default_factory=dict)
     summary_numeric_columns: dict[str, list[Decimal]] = Field(default_factory=dict)
     is_catalog_like: bool = False
+    analysis_mode: AnalysisMode = "invoice_reconciliation"
     llm_verification_status: Literal["LLM_VERIFIED", "LLM_UNVERIFIED"] | None = None
     llm_reconciliation_diff: Decimal | None = None
 
 
 __all__ = [
+    "AnalysisMode",
     "DocumentSummaryTotals",
     "DocumentType",
     "ParseStatus",

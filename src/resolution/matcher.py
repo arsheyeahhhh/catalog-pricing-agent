@@ -33,7 +33,7 @@ BM25_WEIGHT = 0.55
 SEMANTIC_WEIGHT = 0.45
 MAX_MISMATCH_CAP = 0.74
 
-ResolutionDecision = Literal["MATCH", "NEEDS_REVIEW", "NEW_SKU"]
+ResolutionDecision = Literal["MATCH", "NEEDS_REVIEW", "NEW_SKU", "NOT_APPLICABLE"]
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:\.[0-9]+)?")
 _JOINED_UNIT_RE = re.compile(r"^(\d+(?:\.\d+)?)(g|gm|gms|ml|kg|l|pcs|pc)$")
